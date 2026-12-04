@@ -72,7 +72,8 @@ RUN case "$(uname -m)" in \
 RUN (wget -O cdsclient.tar.gz https://cdsarc.cds.unistra.fr/ftp/pub/sw/cdsclient.tar.gz \
         || wget -O cdsclient.tar.gz https://mirrors.mit.edu/macports/distfiles/cdsclient/cdsclient-3.84.tar.gz) \
         && tar -xzvf cdsclient.tar.gz -C /usr/src && rm cdsclient.tar.gz \
-        && cd /usr/src/cdsclient-* && ./configure && make && make install
+        && cd /usr/src/cdsclient-* && ./configure && make && make install \
+        && sed -i 's#http://\$site#https://$site#g' /usr/local/bin/vizquery
 
 RUN cd / \
         && git clone https://github.com/acbecker/hotpants.git \

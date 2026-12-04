@@ -1,11 +1,21 @@
 import getpass
+import io
 import json
 import os
 import sys
 from datetime import datetime
 
+import numpy as np
 import requests
+from astropy import units as u
+from astropy.coordinates import SkyCoord
+from astropy.io import fits
+from astropy.nddata import Cutout2D
 from astropy.time import Time
+from astropy.visualization import ZScaleInterval
+from astropy.wcs import WCS
+from matplotlib.figure import Figure
+from reproject import reproject_interp
 
 import lsc
 
@@ -150,7 +160,7 @@ def photometry_value(row):
     }
     if value['background_subtracted']:
         value['reduction_type'] = 'manual'
-        value['template_source'] = next((source for source in ('SDSS', 'PS1') if source in row['filename']), 'LCO')
+        value['template_source'] = next((source for source in ('SDSS', 'PS1', 'DECam') if source in row['filename']), 'LCO')
         algorithm = {0: 'Hotpants', 1: 'PyZOGY'}.get(row['difftype'])
         if algorithm:
             value['subtraction_algorithm'] = algorithm
@@ -247,6 +257,33 @@ def _post_image(target_id, path, data_product_type, groups):
     return _post_with_groups(groups, post)
 
 
+def _image(path):
+    path = path if os.path.isfile(path) else path + '.fz'
+    with fits.open(path) as hdulist:
+        hdu = hdulist['SCI'] if 'SCI' in hdulist else next(h for h in hdulist if h.data is not None)
+        return hdu.data.astype(float), WCS(hdu.header).celestial
+
+
+def triplet_png(row, value):
+    science = _query('select photlco.filepath, photlco.filename from photpairing join photlco '
+                     'on photlco.filename=photpairing.namein where photpairing.nameout="{}"'.format(row['filename']))[0]
+    target = _query('select ra0, dec0 from targets where id={:d}'.format(int(row['targetid'])))[0]
+    data, wcs = _image(science['filepath'] + science['filename'])
+    cutout = Cutout2D(data, SkyCoord(float(target['ra0']), float(target['dec0']), unit='deg'), 1.8 * u.arcmin,
+                      wcs=wcs, mode='partial', fill_value=np.nan)
+    panels = [cutout.data] + [reproject_interp(_image(value[key]), cutout.wcs, shape_out=cutout.shape, return_footprint=False)
+                              for key in ('template_image', 'difference_image')]
+    fig = Figure(figsize=(9, 3))
+    for ax, panel, title in zip(fig.subplots(1, 3), panels, ('Science', 'Template', 'Difference')):
+        vmin, vmax = ZScaleInterval().get_limits(panel[np.isfinite(panel)])
+        ax.imshow(panel, origin='lower', cmap='gray', vmin=vmin, vmax=vmax)
+        ax.set_title(title)
+        ax.axis('off')
+    buffer = io.BytesIO()
+    fig.savefig(buffer, format='png', bbox_inches='tight')
+    return buffer.getvalue()
+
+
 def upload_difference_images(filenames):
     if not configured():
         raise RuntimeError('SNEX_URL and SNEX_API_TOKEN must be set to upload images to SNEx')
@@ -259,15 +296,21 @@ def upload_difference_images(filenames):
             row = rows[0]
             target_id, standard = get_target(row['targetid'], targets)
             value = photometry_value(row)
-            for key, data_product_type in (('difference_image', 'difference_image'), ('template_image', 'template_image')):
-                if value.get(key) and not _post_image(target_id, value[key], data_product_type, photometry_groups(row)).get('already_posted'):
-                    posted += 1
+            product_id = os.path.basename(value['difference_image']).split('.fits')[0]
+            png = triplet_png(row, value)
+            params = {'target': target_id, 'data_product_type': 'difference_image', 'product_id': product_id}
+
+            def post(groups):
+                return _api('POST', '/api/dataproducts/', files={'file': (product_id + '.png', png, 'image/png')},
+                            data=_with_groups(params, groups, encode=True))
+            if not _post_with_groups(photometry_groups(row), post).get('already_posted'):
+                posted += 1
         except (requests.ConnectionError, requests.Timeout, SNExAuthError):
             raise
         except Exception as e:
             failed.append(filename)
             print('SNEx image upload failed for {}: {}'.format(filename, e))
-    print('SNEx difference images: {} files posted, {} frames failed'.format(posted, len(failed)))
+    print('SNEx difference images: {} triplets posted, {} frames failed'.format(posted, len(failed)))
     return failed
 
 

@@ -26,26 +26,15 @@ _auth = None
 _warned = False
 
 
-def _db():
+def _query(sql):
     global _conn
     if _conn is None:
         _conn = lsc.mysqldef.dbConnect(*lsc.mysqldef.getconnection('lcogt2'))
-    return _conn
-
-
-def _query(sql):
-    return lsc.mysqldef.query([sql], _db())
+    return lsc.mysqldef.query([sql], _conn)
 
 
 def configured():
     return bool(os.environ.get('SNEX_URL', '') and os.environ.get('SNEX_API_TOKEN', ''))
-
-
-def _credentials():
-    global _auth
-    if _auth is None:
-        _auth = (lsc.util.userinput('SNEx username: '), getpass.getpass('SNEx password: '))
-    return _auth
 
 
 class SNExAuthError(RuntimeError):
@@ -53,13 +42,16 @@ class SNExAuthError(RuntimeError):
 
 
 def _api(method, path, **kwargs):
+    global _auth
     url = os.environ['SNEX_URL'].rstrip('/')
     headers = {'Accept': 'application/json'}
     if os.environ.get('SNEX_API_TOKEN', ''):
         headers['Authorization'] = 'Token ' + os.environ['SNEX_API_TOKEN']
         response = requests.request(method, url + path, headers=headers, allow_redirects=False, timeout=(10, 120), **kwargs)
     else:
-        response = requests.request(method, url + path, auth=_credentials(), headers=headers, allow_redirects=False,
+        if _auth is None:
+            _auth = (lsc.util.userinput('SNEx username: '), getpass.getpass('SNEx password: '))
+        response = requests.request(method, url + path, auth=_auth, headers=headers, allow_redirects=False,
                                     timeout=(10, 120), **kwargs)
     if response.status_code in (301, 302, 401) or (response.status_code == 403 and (
             'Invalid token' in response.text or 'credentials were not provided' in response.text)):
@@ -147,7 +139,8 @@ def photometry_value(row):
         'telescope': row['telescope'] or '',
         'instrument': row['instrument'] or '',
         'basename': row['filename'].split('.')[0],
-        'exptime': row['exptime'],
+        'exposure_time': row['exptime'],
+        'unit': 'mag',
         'fwhm': measured(row['fwhm']),
         'wcs': None if row['wcs'] is None else int(row['wcs']),
         'psfx': measured(row['psfx']),
@@ -158,6 +151,17 @@ def photometry_value(row):
         'dapmag': measured(row['dapmag']),
         'background_subtracted': row['filetype'] == 3,
     }
+    try:
+        response = requests.get('https://archive-api.lco.global/frames/',
+                                params={'basename_exact': value['basename'], 'include_related_frames': False},
+                                headers={'Authorization': 'Token ' + os.environ['LCO_API_KEY']},
+                                timeout=(10, 60))
+        response.raise_for_status()
+        results = response.json()['results']
+        if results:
+            value['frame_id'] = results[0]['id']
+    except (requests.RequestException, KeyError) as e:
+        print('Could not look up the archive frame id for {}: {}'.format(value['basename'], e))
     if value['background_subtracted']:
         value['reduction_type'] = 'manual'
         value['template_source'] = next((source for source in ('SDSS', 'PS1', 'DECam') if source in row['filename']), 'LCO')
@@ -172,28 +176,18 @@ def photometry_value(row):
     return value
 
 
-def _timestamp(row):
-    if row['mjd'] is not None:
-        return Time(row['mjd'], format='mjd').isot + 'Z'
-    if row['dateobs'] is not None:
-        return '{}T{}Z'.format(row['dateobs'], str(row['ut'] or '00:00:00').zfill(8))
-    return None
-
-
-def _auto_upload_since():
-    try:
-        with open(AUTO_UPLOAD_MARKER) as f:
-            return datetime.strptime(f.read().strip(), '%Y-%m-%d %H:%M:%S')
-    except (IOError, OSError, ValueError):
-        return None
-
-
 def upload_photometry(filenames, final=True):
     if not os.environ.get('SNEX_URL', ''):
         raise RuntimeError('SNEX_URL must be set to upload to SNEx')
     if not configured() and not sys.stdin.isatty():
         raise RuntimeError('SNEX_API_TOKEN must be set to upload to SNEx without a terminal')
-    since = None if final else _auto_upload_since()
+    since = None
+    if not final:
+        try:
+            with open(AUTO_UPLOAD_MARKER) as f:
+                since = datetime.strptime(f.read().strip(), '%Y-%m-%d %H:%M:%S')
+        except (IOError, OSError, ValueError):
+            pass
     started = _query('select now() as now')[0]['now']
     targets, failed, skipped = {}, [], 0
     results = {'created': 0, 'updated': 0, 'unchanged': 0, 'kept_final': 0}
@@ -206,8 +200,11 @@ def upload_photometry(filenames, final=True):
             if since and row['lastmodified'] < since:
                 skipped += 1
                 continue
-            timestamp = _timestamp(row)
-            if timestamp is None:
+            if row['mjd'] is not None:
+                timestamp = Time(row['mjd'], format='mjd').isot + 'Z'
+            elif row['dateobs'] is not None:
+                timestamp = '{}T{}Z'.format(row['dateobs'], str(row['ut'] or '00:00:00').zfill(8))
+            else:
                 failed.append(filename)
                 print('SNEx upload skipped for {}: no mjd or dateobs'.format(filename))
                 continue

@@ -4,6 +4,11 @@ import numpy as np
 import lsc
 import datetime
 from astropy.table import Table
+from astropy.wcs import WCS
+
+DECAM_PIXSCALE = 0.387
+DECAM_TILE_SIZE = 1700
+DECAM_TILE_STEP = 0.15
 
 def jd2date(inputjd):
  jd0 = 2451544.5 # On Jan 1, 2000 00:00:00
@@ -333,6 +338,31 @@ def sdss_swarp(imglist,_telescope='spectral',_ra='',_dec='',output='', objname='
        if not _dec:
           _dec = hdr.get('DEC_DEG')
 
+    elif survey == 'decam':
+       out1 = 'DECam'
+       for name in imglist:
+          with fits.open(name) as hdulist:
+             data = np.squeeze(hdulist[0].data).astype(float)
+             header = WCS(hdulist[0].header).celestial.to_header()
+          fits.writeto(name, data, header, overwrite=True)
+       hdr = fits.getheader(imglist[0])
+       _filter = os.path.basename(imglist[0]).replace('.fits', '').split('_')[-1]
+       _gain = 1
+       _ron = 0
+       _saturate = 61000
+       _dayobs = '20190101'
+       _mjd = MJDnow(datetime.datetime(2019, 1, 1))
+
+    elif survey == 'lco':
+       out1 = 'LCO'
+       hdr = fits.getheader(imglist[0])
+       _filter = hdr.get('FILTER')
+       _gain = hdr.get('GAIN', 1)
+       _ron = hdr.get('RDNOISE', 0)
+       _saturate = hdr.get('SATURATE', 61000)
+       _dayobs = str(hdr.get('DAY-OBS'))
+       _mjd = hdr.get('MJD-OBS')
+
     #  airmass
     if 'airmass' in hdr:
         _airmass = hdr.get('airmass')
@@ -350,7 +380,7 @@ def sdss_swarp(imglist,_telescope='spectral',_ra='',_dec='',output='', objname='
        _dateobs = jd2date(_mjd+2400000.5).strftime('%Y-%m-%dT%H:%M:%S.%f')
 
     if not output:
-       output = _telescope+'_'+str(out1)+'_'+str(_dayobs)+'_'+str(_filter)+'_'+objname +'.fits'
+       output = _telescope+'_'+str(out1)+'_'+str(_dayobs)+'_'+str(_filter)+'_'+objname.replace(' ', '') +'.fits'
 
     imgmask = [] 
     skylevel = []
@@ -387,6 +417,9 @@ def sdss_swarp(imglist,_telescope='spectral',_ra='',_dec='',output='', objname='
           img_data,img_header=fits.getdata(jj, header=True)
           img_data += 6000
           skylevel.append(np.nanmean(img_data))
+    elif survey in ['decam', 'lco']:
+       imgmask = [i for i in imglist if i.endswith('.weight.fits')]
+       imglist = [i for i in imglist if i not in imgmask]
 
 #    elif len(welist):
 #       imglist = [j for j in imglist if j not in welist]
@@ -452,6 +485,15 @@ def sdss_swarp(imglist,_telescope='spectral',_ra='',_dec='',output='', objname='
         hd['TELESCOP'] = ('PS1', 'name of the telescope')
         hd['INSTRUME'] = ('PS1', 'instrument used')
         hd['SITEID'] = ('PS1', 'ID code of the Observatory site')
+    elif survey == 'decam':
+        hd['TELESCOP'] = ('DECam', 'name of the telescope')
+        hd['INSTRUME'] = ('DECam', 'instrument used')
+        hd['SITEID'] = ('DECam', 'ID code of the Observatory site')
+        hd['EXPTIME'] = (1, 'dummy exposure time')
+    elif survey == 'lco':
+        hd['TELESCOP'] = ('LCO', 'name of the telescope')
+        hd['INSTRUME'] = ('LCO', 'instrument used')
+        hd['SITEID'] = ('LCO', 'ID code of the Observatory site')
 
     ar, hdr = northupeastleft(data=ar, header=hd)
     out_fits = fits.PrimaryHDU(header=hd, data=ar)
@@ -546,18 +588,30 @@ def geturl(ra, dec, size=10000, output_size=None, filters="gri", format="fits", 
     return url
 
 ##################################################################################
-def sloanimage(img,survey='sloan',frames=[], show=False, force=False):
+def sloanimage(img='',survey='sloan',frames=[], show=False, force=False, targetid=None, tel='', filt=''):
    import sys
    from lsc.util import readhdr, readkey3, display_image
    from lsc.lscabsphotdef import deg2HMS
-   if show:
-      display_image(img,1,True,'','')
-   hdr = readhdr(img)
-   _ra = readkey3(hdr,'RA')
-   _dec = readkey3(hdr,'DEC')
-   _object = readkey3(hdr,'object')
-   _instrume = readkey3(hdr,'instrume')
-   _filter = readkey3(hdr,'filter')
+   from lsc.mysqldef import query
+   from lsc.myloopdef import conn
+   if img:
+      if show:
+         display_image(img,1,True,'','')
+      hdr = readhdr(img)
+      _ra = readkey3(hdr,'RA')
+      _dec = readkey3(hdr,'DEC')
+      _object = readkey3(hdr,'object')
+      _instrume = readkey3(hdr,'instrume')
+      _filter = readkey3(hdr,'filter')
+   elif targetid:
+      target = query(['select ra0, dec0 from targets where id={:d}'.format(int(targetid))], conn)[0]
+      _ra = float(target['ra0'])
+      _dec = float(target['dec0'])
+      _object = query(['select name from targetnames where targetid={:d}'.format(int(targetid))], conn)[0]['name']
+      _instrume = tel
+      _filter = filt
+   else:
+      sys.exit('exit, give an image or a targetid')
    _radius = 1100
    filt={'up':'u','gp':'g','rp':'r','ip':'i','zs':'z'}
 
@@ -594,10 +648,14 @@ def sloanimage(img,survey='sloan',frames=[], show=False, force=False):
       for i in [-2.0, -1.0, 0.0, 1.0, 2.0]:
           frame = geturl(_ra+i*DR, _dec-i*DD, filters=_band)
           frames.append(frame)
+   elif survey == 'decam':
+      frames = download_decam(_ra, _dec, _band, force=force)
+   elif survey == 'lco':
+      frames = download_lco(frames[0], force=force) if len(frames) else []
    if len(frames):
        out, varimg = sdss_swarp(frames,_telescope,_ra,_dec,'',_object, survey, show=show)
    else:
-       sys.exit('exit, no PS1 images have been downloaded')
+       sys.exit('exit, no {} images have been downloaded'.format(survey))
    return out, varimg
 ####################################################
 
@@ -656,3 +714,58 @@ def downloadPS1(homedir,filename):
     return frames
 
 ################################################################################################################
+
+
+def legacy_cutout(ra, dec, band, layer, output, force=False):
+    import requests
+    if force or not os.path.isfile(output):
+        params = {'ra': ra, 'dec': dec, 'pixscale': DECAM_PIXSCALE, 'size': DECAM_TILE_SIZE, 'bands': band, 'layer': layer}
+        response = requests.get('https://www.legacysurvey.org/viewer/fits-cutout', params=params, timeout=600)
+        if response.status_code != 200 or not response.content.startswith(b'SIMPLE'):
+            print('no DECam {} cutout: HTTP {}'.format(layer, response.status_code))
+            return None
+        with open(output, 'wb') as f:
+            f.write(response.content)
+    return output
+
+
+def download_decam(_ra, _dec, _band, force=False):
+    images = []
+    weights = []
+    for i in [-1, 0, 1]:
+        for j in [-1, 0, 1]:
+            ra = _ra + i * DECAM_TILE_STEP / np.cos(np.radians(_dec))
+            dec = _dec + j * DECAM_TILE_STEP
+            name = 'decam_{:.5f}_{:+.5f}_{}'.format(ra, dec, _band)
+            image = legacy_cutout(ra, dec, _band, 'ls-dr10', name + '.fits', force)
+            if image is None or not np.any(fits.getdata(image)):
+                continue
+            images.append(image)
+            weights.append(legacy_cutout(ra, dec, _band, 'ls-dr10-invvar', name + '.weight.fits', force))
+    if not images:
+        print('no DECam coverage at {} {} in {}'.format(_ra, _dec, _band))
+        return []
+    return images + weights if all(weights) else images
+
+
+def download_lco(url, force=False):
+    import io
+    import requests
+    name = 'lco_' + os.path.basename(url.split('?')[0]).replace('.fits.fz', '').replace('.fits', '')
+    if force or not os.path.isfile(name + '.fits') or not os.path.isfile(name + '.weight.fits'):
+        response = requests.get(url, timeout=600)
+        if response.status_code != 200:
+            print('LCO archive download failed: HTTP {}'.format(response.status_code))
+            return []
+        with fits.open(io.BytesIO(response.content)) as hdulist:
+            header = hdulist['SCI'].header.copy()
+            data = hdulist['SCI'].data.astype(float)
+            weight = np.ones_like(data)
+            if 'ERR' in hdulist:
+                error = hdulist['ERR'].data.astype(float)
+                weight = np.where(error > 0, 1. / np.where(error > 0, error, 1.) ** 2, 0.)
+            if 'BPM' in hdulist:
+                weight[hdulist['BPM'].data > 0] = 0.
+        fits.writeto(name + '.fits', data, header, overwrite=True)
+        fits.writeto(name + '.weight.fits', weight, header, overwrite=True)
+    return [name + '.fits', name + '.weight.fits']

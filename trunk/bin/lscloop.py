@@ -29,7 +29,7 @@ if __name__ == "__main__":   # main program
                         choices=['wcs', 'psf', 'psfmag', 'zcat', 'abscat', 'mag', 'goodcat', 'quality', 'cosmic', 'diff'])
     parser.add_argument("-s", "--stage", default='',
                         choices=['wcs', 'psf', 'psfmag', 'zcat', 'abscat', 'mag', 'local', 'getmag', 'merge', 'mergeall', 'diff',
-                                 'template', 'makestamp', 'apmag', 'cosmic', 'ingestsloan', 'ingestps1', 'fpack',
+                                 'template', 'makestamp', 'apmag', 'cosmic', 'ingestsloan', 'ingestps1', 'ingestdecam', 'fpack',
                                  'checkwcs', 'checkpsf', 'checkmag', 'checkquality', 'checkpos', 'checkcat',
                                  'checkmissing', 'checkfvd', 'checkcosmic', 'checkdiff'])
     parser.add_argument("-R", "--RA", default='')
@@ -95,7 +95,7 @@ if __name__ == "__main__":   # main program
     parser.add_argument("--max_apercorr", type=float, default=0.1, help="absolute value of the maximum aperture correction (mag) above which a PSF is marked as bad")
     parser.add_argument("--uploadtosnex", nargs="?", const="final", choices=["final", "auto"],
                         help="Upload the photometry of the selected images to SNEx after the stage runs, as the final reduction; \"auto\" uploads it as automatic and never changes a final point")
-    parser.add_argument("--uploaddiffimages", action="store_true", help="Upload the difference and template images of the selected difference images (--filetype 3) to SNEx")
+    parser.add_argument("--uploaddiffimages", action="store_true", help="Upload a science/template/difference PNG triplet of the selected difference images (--filetype 3) to SNEx")
     parser.add_argument('--pixstack-limit', dest='pixstack_limit', type=int, help='Modify set_extract_pixstack in sep via PyZOGY', default=None)
     args = parser.parse_args()
     if args.multicore >= cpu_count():
@@ -211,6 +211,8 @@ if __name__ == "__main__":   # main program
                 lsc.myloopdef.run_ingestsloan(listfile, 'sloan', show=args.show, force=args.force)
             elif args.stage == 'ingestps1':
                 lsc.myloopdef.run_ingestsloan(listfile, 'ps1', args.ps1frames, show=args.show, force=args.force)
+            elif args.stage == 'ingestdecam':
+                lsc.myloopdef.run_ingestsloan(listfile, 'decam', show=args.show, force=args.force)
             elif args.stage == 'zcat':
                 def run_absphot(img):
                     return lsc.lscabsphotdef.absphot(img, args.field, args.catalogue, args.fix, args.sigma_clip, args.interactive,
@@ -257,14 +259,12 @@ if __name__ == "__main__":   # main program
                 else:
                     suffix = '.{}.diff.fits'.format(args.temptel).replace('..', '.')
 
-                if args.temptel.upper() in ['SDSS', 'PS1']:
+                if args.temptel.upper() in ['SDSS', 'PS1', 'DECAM', 'LCO']:
                     if args.telescope == 'kb':
                         fake_temptel = 'sbig'
                     elif args.telescope == 'fs':
                         fake_temptel = 'spectral'
-                    elif args.telescope == 'fl':
-                        fake_temptel = 'sinistro'
-                    elif args.telescope == 'fa':
+                    elif args.telescope in ['fl', 'fa', '1m0']:
                         fake_temptel = 'sinistro'
                     elif args.telescope == 'ep':
                         fake_temptel = 'muscat'
@@ -288,7 +288,14 @@ if __name__ == "__main__":   # main program
                         ll00[i] = np.take(ll00[i], inds)
                     lltemp = lsc.myloopdef.filtralist(ll00, filters, '', args.name, args.RA, args.DEC, '', 4, args.groupidcode, '', '', '', None, args.targetid)
 
-                if not lista or not lltemp:
+                    survey_tokens = ['_SDSS_', '_PS1_', '_DECAM_', '_LCO_']
+                    if args.temptel.upper() in ['SDSS', 'PS1', 'DECAM', 'LCO']:
+                        keep = ['_{}_'.format(args.temptel.upper()) in f.upper() for f in lltemp['filename']]
+                    else:
+                        keep = [not any(t in f.upper() for t in survey_tokens) for f in lltemp['filename']]
+                    lltemp = {key: np.asarray(val)[keep] for key, val in lltemp.items()}
+
+                if not lista or not lltemp or not len(lltemp['filename']):
                     raise Exception('template not found')
 
                 listtemp = np.array([k + v for k, v in zip(lltemp['filepath'], lltemp['filename'])])
@@ -338,5 +345,9 @@ if __name__ == "__main__":   # main program
             lsc.format_for_snex.upload_photometry(ll['filename'], final=args.uploadtosnex == 'final')
         if args.uploaddiffimages:
             lsc.format_for_snex.upload_difference_images(ll['filename'])
+    elif args.stage in ['ingestsloan', 'ingestps1', 'ingestdecam'] and args.targetid and args.filter:
+        imgtype = {'ingestsloan': 'sloan', 'ingestps1': 'ps1', 'ingestdecam': 'decam'}[args.stage]
+        lsc.myloopdef.run_ingestsloan([], imgtype, args.ps1frames, show=args.show, force=args.force,
+                                      targetid=args.targetid, tel='fa', filt=args.filter[0])
     else:
         print('\n### no data selected')

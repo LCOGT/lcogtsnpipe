@@ -259,7 +259,7 @@ if __name__ == "__main__":   # main program
                 else:
                     suffix = '.{}.diff.fits'.format(args.temptel).replace('..', '.')
 
-                if args.temptel.upper() in ['SDSS', 'PS1']:
+                if args.temptel.upper() in ['SDSS', 'PS1', 'DECAM', 'LCO']:
                     template_names = {lsc.instruments.get_instrument(camera).template_name for camera in ll['instrument']}
                     if len(template_names) > 1:
                         raise Exception('selected images need different templates: narrow -T to one camera, e.g. ep60')

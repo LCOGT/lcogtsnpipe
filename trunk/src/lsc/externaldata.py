@@ -580,13 +580,26 @@ def sloanimage(img='',survey='sloan',frames=[], show=False, force=False, targeti
    import sys
    from lsc.util import readhdr, readkey3, display_image
    from lsc.lscabsphotdef import deg2HMS
-   if show:
-      display_image(img,1,True,'','')
-   hdr = readhdr(img)
-   _ra = readkey3(hdr,'RA')
-   _dec = readkey3(hdr,'DEC')
-   _object = readkey3(hdr,'object')
-   _filter = readkey3(hdr,'filter')
+   from lsc.mysqldef import query
+   from lsc.myloopdef import conn
+   if img:
+      if show:
+         display_image(img,1,True,'','')
+      hdr = readhdr(img)
+      _ra = readkey3(hdr,'RA')
+      _dec = readkey3(hdr,'DEC')
+      _object = readkey3(hdr,'object')
+      _instrume = readkey3(hdr,'instrume')
+      _filter = readkey3(hdr,'filter')
+   elif targetid:
+      target = query(['select ra0, dec0 from targets where id={:d}'.format(int(targetid))], conn)[0]
+      _ra = float(target['ra0'])
+      _dec = float(target['dec0'])
+      _object = query(['select name from targetnames where targetid={:d}'.format(int(targetid))], conn)[0]['name']
+      _instrume = tel
+      _filter = filt
+   else:
+      sys.exit('exit, give an image or a targetid')
    _radius = 1100
    filt={'up':'u','gp':'g','rp':'r','ip':'i','zs':'z'}
 
@@ -595,7 +608,7 @@ def sloanimage(img='',survey='sloan',frames=[], show=False, force=False, targeti
    else:
       _band = _filter
 
-   inst = lsc.instruments.get_instrument(hdr)
+   inst = lsc.instruments.get_instrument(_instrume)
    _telescope = inst.template_name
 
    print(_ra, _dec, _band, _radius)

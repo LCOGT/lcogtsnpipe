@@ -1,5 +1,8 @@
 from astropy.io import fits
+import io
 import os
+import requests
+from urllib.parse import urlencode
 import numpy as np
 import lsc
 import datetime
@@ -9,6 +12,7 @@ from astropy.wcs import WCS
 DECAM_PIXSCALE = 0.387
 DECAM_TILE_SIZE = 1700
 DECAM_TILE_STEP = 0.15
+DECAM_SKY_NSIGMA = 10.
 
 def jd2date(inputjd):
  jd0 = 2451544.5 # On Jan 1, 2000 00:00:00
@@ -408,6 +412,13 @@ def sdss_swarp(imglist,_telescope='spectral',_ra='',_dec='',output='', objname='
     elif survey in ['decam', 'lco']:
        imgmask = [i for i in imglist if i.endswith('.weight.fits')]
        imglist = [i for i in imglist if i not in imgmask]
+       for jj in imglist:
+          img_data = fits.getdata(jj)
+          img_data = img_data[np.isfinite(img_data) & (img_data != 0)]
+          if survey == 'lco':
+             skylevel.append(np.median(img_data))
+          else:
+             skylevel.append(DECAM_SKY_NSIGMA * 1.4826 * np.median(np.abs(img_data - np.median(img_data))))
 
 #    elif len(welist):
 #       imglist = [j for j in imglist if j not in welist]
@@ -694,17 +705,21 @@ def downloadPS1(homedir,filename):
 ################################################################################################################
 
 
-def legacy_cutout(ra, dec, band, layer, output, force=False):
-    import requests
+def legacy_cutout(ra, dec, band, output, force=False):
+    weight_output = output.replace('.fits', '.weight.fits')
     if force or not os.path.isfile(output):
-        params = {'ra': ra, 'dec': dec, 'pixscale': DECAM_PIXSCALE, 'size': DECAM_TILE_SIZE, 'bands': band, 'layer': layer}
-        response = requests.get('https://www.legacysurvey.org/viewer/fits-cutout', params=params, timeout=600)
+        params = {'ra': ra, 'dec': dec, 'pixscale': DECAM_PIXSCALE, 'size': DECAM_TILE_SIZE, 'bands': band, 'layer': 'ls-dr10'}
+        response = requests.get('https://www.legacysurvey.org/viewer/fits-cutout?' + urlencode(params) + '&invvar', timeout=600)
         if response.status_code != 200 or not response.content.startswith(b'SIMPLE'):
-            print('no DECam {} cutout: HTTP {}'.format(layer, response.status_code))
-            return None
-        with open(output, 'wb') as f:
-            f.write(response.content)
-    return output
+            print('no DECam cutout: HTTP {}'.format(response.status_code))
+            return None, None
+        with fits.open(io.BytesIO(response.content)) as hdulist:
+            fits.writeto(output, hdulist[0].data, hdulist[0].header, overwrite=True)
+            if len(hdulist) > 1 and hdulist[1].data is not None:
+                fits.writeto(weight_output, hdulist[1].data, hdulist[1].header, overwrite=True)
+            else:
+                print('no DECam invvar for {}'.format(output))
+    return output, (weight_output if os.path.isfile(weight_output) else None)
 
 
 def download_decam(_ra, _dec, _band, force=False):
@@ -715,11 +730,11 @@ def download_decam(_ra, _dec, _band, force=False):
             ra = _ra + i * DECAM_TILE_STEP / np.cos(np.radians(_dec))
             dec = _dec + j * DECAM_TILE_STEP
             name = 'decam_{:.5f}_{:+.5f}_{}'.format(ra, dec, _band)
-            image = legacy_cutout(ra, dec, _band, 'ls-dr10', name + '.fits', force)
+            image, weight = legacy_cutout(ra, dec, _band, name + '.fits', force)
             if image is None or not np.any(fits.getdata(image)):
                 continue
             images.append(image)
-            weights.append(legacy_cutout(ra, dec, _band, 'ls-dr10-invvar', name + '.weight.fits', force))
+            weights.append(weight)
     if not images:
         print('no DECam coverage at {} {} in {}'.format(_ra, _dec, _band))
         return []

@@ -197,7 +197,7 @@ def score_difference(path):
     if not sigma > 0:
         return coverage, np.inf
     outliers = np.mean(np.abs(pixels - median) > 5. * sigma)
-    noise = header['DSIG00'] / header['DSIGE00'] if header.get('DSIG00') and header.get('DSIGE00') else 1.
+    noise = float(header['DSIGE00']) / float(header['DSIG00']) if header.get('DSIG00') and header.get('DSIGE00') else 1.
     return coverage, noise * (1. + 100. * outliers)
 
 

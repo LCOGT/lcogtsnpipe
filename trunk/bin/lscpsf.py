@@ -9,6 +9,8 @@ import os
 from pyraf import iraf
 from optparse import OptionParser
 
+DEFAULT_DATAMIN = -100
+
 if __name__ == "__main__":
     start_time = time.time()
     parser = OptionParser(usage=usage, description=description)
@@ -32,8 +34,8 @@ if __name__ == "__main__":
                       help='use input catalog  \t\t %default')
     parser.add_option("--fix", action="store_true", dest='fixaperture', default=False,
                       help='fixaperture \t\t\t [%default]')
-    parser.add_option("--datamin", type=int, default=-100,
-                      help="value below which pixels are considered bad")
+    parser.add_option("--datamin", type=int,
+                      help="value below which pixels are considered bad (default = -SKYLEVEL in header if present, otherwise -100)")
     parser.add_option("--datamax", type=int,
                       help="value above which pixels are considered saturated (default = SATURATE in header)")
     parser.add_option("--banzai", action="store_true", help="use souces from sextractor instead of catalog")
@@ -88,10 +90,14 @@ if __name__ == "__main__":
                         if catalog:
                             break
             datamax = option.datamax
+            datamin = option.datamin
+            if datamin is None:
+                hdr = lsc.util.readhdr(img)
+                datamin = -float(hdr['SKYLEVEL']) if 'SKYLEVEL' in hdr else DEFAULT_DATAMIN
             while True:
                 result, fwhm, aperture_correction = lsc.lscpsfdef.ecpsf(img_for_psf, fwhm0, option.threshold, psfstars,
                                                    option.distance, option.interactive, psffun, fixaperture,
-                                                   catalog, option.datamin, datamax, option.show, make_sn2, max_apercorr=option.max_apercorr)
+                                                   catalog, datamin, datamax, option.show, make_sn2, max_apercorr=option.max_apercorr)
                 print('\n### ' + str(result))
                 if option.show:
 #                    lsc.util.marksn2(img + '.fits', img + '.sn2.fits', 1, '')

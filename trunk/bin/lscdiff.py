@@ -443,6 +443,7 @@ if __name__ == "__main__":
                         dictionary['exptime'] =  lsc.util.readkey3(hd, 'exptime')
                         dictionary['psf'] = 'X'
                         dictionary['mag'] = 9999
+                        dictionary['limmag'] = 9999
                         dictionary['psfmag'] = 9999
                         dictionary['apmag'] = 9999
                         dictionary['z1'] = 9999

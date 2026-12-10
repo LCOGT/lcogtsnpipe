@@ -8,6 +8,7 @@ from argparse import ArgumentParser
 from datetime import datetime, timedelta
 
 import numpy as np
+from astropy import units as u
 from astropy.io import fits
 from astropy.time import Time
 from astropy.wcs import WCS
@@ -27,6 +28,8 @@ ARCHIVE_START = '2014-01-01'
 TEMPDATE = '19900101-20300101'
 MIN_COVERAGE = 0.5
 COVERAGE_TOLERANCE = 0.05
+LIMIT_NSIGMA = 3.
+GW_TRIPLET_SIZE = 4. * u.arcmin
 
 
 def run(cmd, timeout, cwd=None):
@@ -174,7 +177,7 @@ def ingest_template(targetid, filt, band, image, source, timeout, frame=None):
 
 def subtract(targetid, band, source, epoch, timeout):
     run(['lscloop.py', '--targetid', str(targetid), '-T', 'fa', '-e', epoch, '-f', band, '-b', 'diff', '-s', 'diff',
-         '--temptel', source, '--tempdate', TEMPDATE, '--normalize', 't'], timeout)
+         '--temptel', source, '--tempdate', TEMPDATE, '--normalize', 'i'], timeout)
 
 
 def ingested_difference(science_filename, source):
@@ -189,16 +192,16 @@ def score_difference(path):
         header = hdulist[0].header
     valid = np.isfinite(data) & (np.abs(data) > 1e-20)
     coverage = float(valid.mean())
-    if coverage < MIN_COVERAGE:
-        return coverage, np.inf
+    if not valid.any():
+        return coverage, np.inf, np.nan
     pixels = data[valid]
     median = np.median(pixels)
     sigma = 1.4826 * np.median(np.abs(pixels - median))
-    if not sigma > 0:
-        return coverage, np.inf
+    if coverage < MIN_COVERAGE or not sigma > 0:
+        return coverage, np.inf, sigma
     outliers = np.mean(np.abs(pixels - median) > 5. * sigma)
     noise = float(header['DSIGE00']) / float(header['DSIG00']) if header.get('DSIG00') and header.get('DSIGE00') else 1.
-    return coverage, noise * (1. + 100. * outliers)
+    return coverage, noise * (1. + 100. * outliers), sigma
 
 
 def best_difference(science, sources):
@@ -209,14 +212,30 @@ def best_difference(science, sources):
             scores[source] = score_difference(path) + (path,)
     print('coverage, badness for {}: {}'.format(science['filename'],
           {s: (round(v[0], 3), round(float(v[1]), 3)) for s, v in scores.items()}), flush=True)
-    usable = {s: v for s, v in scores.items() if np.isfinite(v[1])}
-    if not usable:
+    if not scores:
         return None
-    best_coverage = max(v[0] for v in usable.values())
-    eligible = {s: v for s, v in usable.items() if v[0] >= best_coverage - COVERAGE_TOLERANCE}
-    source = min(eligible, key=lambda s: eligible[s][1])
-    print('best template for {}: {}'.format(science['filename'], source), flush=True)
-    return os.path.basename(eligible[source][2])
+    usable = {s: v for s, v in scores.items() if np.isfinite(v[1])}
+    if usable:
+        best_coverage = max(v[0] for v in usable.values())
+        eligible = {s: v for s, v in usable.items() if v[0] >= best_coverage - COVERAGE_TOLERANCE}
+        source = min(eligible, key=lambda s: eligible[s][1])
+        print('best template for {}: {}'.format(science['filename'], source), flush=True)
+    else:
+        source = max(scores, key=lambda s: scores[s][0])
+        print('no good subtraction for {}, using the one with the most coverage: {}'.format(science['filename'], source), flush=True)
+    return scores[source]
+
+
+def difference_limit(path, sigma):
+    filename = os.path.basename(path)
+    row = query('select zn, fwhm, exptime from photlco where filename="{}"'.format(filename))[0]
+    pixscale = fits.getheader(path).get('PIXSCALE')
+    if not sigma > 0 or not row['exptime'] or not pixscale or row['zn'] is None or row['zn'] >= 9000 or not row['fwhm'] or row['fwhm'] >= 9000:
+        return None
+    radius = float(row['fwhm']) / float(pixscale)
+    limit = -2.5 * np.log10(LIMIT_NSIGMA * sigma * np.sqrt(np.pi) * radius / float(row['exptime'])) + float(row['zn'])
+    lsc.mysqldef.updatevalue('photlco', 'limmag', limit, filename)
+    return limit
 
 
 if __name__ == '__main__':
@@ -244,6 +263,7 @@ if __name__ == '__main__':
 
     galaxies = {}
     best = []
+    extras = {}
     for targetid, filt in sorted(images):
         if targetid not in galaxies:
             galaxies[targetid] = None if args.targetid and args.event_time else gw_galaxy_id(targetid)
@@ -286,10 +306,14 @@ if __name__ == '__main__':
             subtract(targetid, band, source, epoch, args.timeout)
 
         for science in group:
-            diff = best_difference(science, sources)
-            if diff:
+            chosen = best_difference(science, sources)
+            if chosen:
+                coverage, badness, sigma, path = chosen
+                diff = os.path.basename(path)
+                print('{:g} sigma limit for {}: {}'.format(LIMIT_NSIGMA, diff, difference_limit(path, sigma)), flush=True)
                 best.append(diff)
+                extras[diff] = {'coverage': round(coverage, 3), 'badness': round(float(badness), 3) if np.isfinite(badness) else None}
 
     if args.uploadtosnex and best:
         format_for_snex.upload_photometry(best, final=True)
-        format_for_snex.upload_difference_images(best)
+        format_for_snex.upload_difference_images(best, size=GW_TRIPLET_SIZE, extras=extras, candidates=True)

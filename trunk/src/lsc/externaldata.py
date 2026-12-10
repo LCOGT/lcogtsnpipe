@@ -13,6 +13,10 @@ DECAM_PIXSCALE = 0.387
 DECAM_TILE_SIZE = 1700
 DECAM_TILE_STEP = 0.15
 DECAM_SKY_NSIGMA = 10.
+PS1_FILENAMES_URL = 'https://ps1images.stsci.edu/cgi-bin/ps1filenames.py'
+PS1_CUTOUT_URL = 'https://ps1images.stsci.edu/cgi-bin/fitscut.cgi'
+PS1_PIXSCALE = 0.25
+PS1_CUTOUT_SIZE = 6400
 
 def jd2date(inputjd):
  jd0 = 2451544.5 # On Jan 1, 2000 00:00:00
@@ -308,16 +312,6 @@ def sdss_swarp(imglist,_telescope='spectral',_ra='',_dec='',output='', objname='
 
     elif survey =='ps1':
        out1 = 'PS1'
-       imglist2=[]
-       for i,img in enumerate(imglist):
-           print(i, img)
-           hdr = fits.open(img[0])
-           if os.path.isfile(re.sub('unconv','unconv_1',img[0])):
-              os.system('rm '+re.sub('unconv','unconv_1',img[0]))
-           fits.writeto(re.sub('unconv','unconv_1',img[0][-43:]),hdr[0].data,hdr[0].header, overwrite=True)
-           imglist2.append(re.sub('unconv','unconv_1',img[0][-43:]))
-           
-       imglist = imglist2
        hdr = fits.getheader(imglist[0])
        _saturate = hdr.get('HIERARCH CELL.SATURATION')
        _filter = str.split(hdr.get('HIERARCH FPA.FILTER'),'.')[0]
@@ -389,22 +383,8 @@ def sdss_swarp(imglist,_telescope='spectral',_ra='',_dec='',output='', objname='
              if 'SKYLEVEL' in img_header:
                 skylevel.append(img_header['SKYLEVEL'])
     elif survey=='ps1':
-       wtlist = [i for i in imglist if '.wt_' in i]
-       mklist = [i for i in imglist if '.mk_' in i]
-       if len(wtlist):
-          for i,name in enumerate(wtlist):
-             weightimg = re.sub('.wt_','.weight.',name)
-             imgmask.append(weightimg)
-             if re.sub('.wt_','.mk_',name) in mklist:
-                weight_data, weight_header = fits.getdata(name, header=True)
-                mask_data, mask_header = fits.getdata(re.sub('.wt_','.mk_',name), header=True)
-                weight_data = 1/weight_data 
-                weight_fits = fits.PrimaryHDU(header=weight_header, data=weight_data)
-                weight_fits.writeto(weightimg, output_verify='fix', overwrite=True)
-             else:
-                os.system('cp '+name+' '+weightimg)
-       imglist = [j for j in imglist if (j not in wtlist) and (j not in mklist)]
-       # measure skylevel in all ps1 images
+       imgmask = [i for i in imglist if i.endswith('.weight.fits')]
+       imglist = [i for i in imglist if i not in imgmask]
        for jj in imglist:
           img_data,img_header=fits.getdata(jj, header=True)
           img_data += 6000
@@ -626,17 +606,7 @@ def sloanimage(img='',survey='sloan',frames=[], show=False, force=False, targeti
    if survey == 'sloan':
       frames = downloadsdss(_ra, _dec, _band, _radius, force)
    elif survey == 'ps1':
-      # tile around the coordinates of the source by 0.15 deg
-      delta= 0.15
-      DR = delta/np.cos(_dec*np.pi/180)
-      DD = delta
-      frames = []
-      for i in [-2.0, -1.0, 0.0, 1.0, 2.0]:
-          frame = geturl(_ra+i*DR, _dec+i*DD, filters=_band)
-          frames.append(frame)
-      for i in [-2.0, -1.0, 0.0, 1.0, 2.0]:
-          frame = geturl(_ra+i*DR, _dec-i*DD, filters=_band)
-          frames.append(frame)
+      frames = download_ps1(_ra, _dec, _band, force=force)
    elif survey == 'decam':
       frames = download_decam(_ra, _dec, _band, force=force)
    elif survey == 'lco':
@@ -737,6 +707,60 @@ def download_decam(_ra, _dec, _band, force=False):
             weights.append(weight)
     if not images:
         print('no DECam coverage at {} {} in {}'.format(_ra, _dec, _band))
+        return []
+    return images + weights if all(weights) else images
+
+
+def ps1_cutout(ra, dec, filename, output, force=False):
+    if force or not os.path.isfile(output):
+        params = {'ra': ra, 'dec': dec, 'size': PS1_CUTOUT_SIZE, 'format': 'fits', 'red': filename}
+        response = requests.get(PS1_CUTOUT_URL, params=params, timeout=600)
+        if response.status_code != 200 or not response.content.startswith(b'SIMPLE'):
+            print('no PS1 cutout of {}: HTTP {}'.format(filename, response.status_code))
+            return None
+        with open(output, 'wb') as f:
+            f.write(response.content)
+    return output
+
+
+def download_ps1(_ra, _dec, _band, force=False):
+    half = PS1_CUTOUT_SIZE * PS1_PIXSCALE / 3600. / 2.
+    skycells = {}
+    for i in [-1, 0, 1]:
+        for j in [-1, 0, 1]:
+            ra = _ra + i * half / np.cos(np.radians(_dec))
+            dec = _dec + j * half
+            table = Table.read('{}?ra={}&dec={}&filters={}&type=stack,stack.wt&format=fits'.format(PS1_FILENAMES_URL, ra, dec, _band), format='ascii')
+            for row in table:
+                skycell = skycells.setdefault('{}.{:03d}'.format(row['projcell'], int(row['subcell'])), {'center': (ra, dec)})
+                skycell[row['type']] = row['filename']
+    images = []
+    weights = []
+    for skycell, files in sorted(skycells.items()):
+        if 'stack' not in files:
+            continue
+        name = 'ps1_{}_{}'.format(skycell, _band)
+        image = ps1_cutout(*files['center'], files['stack'], name + '.fits', force)
+        if image is None:
+            continue
+        with fits.open(image) as hdulist:
+            data = hdulist[0].data.astype(float)
+            header = hdulist[0].header
+        good = np.isfinite(data)
+        if not good.any():
+            continue
+        fits.writeto(image, np.where(good, data, 0.).astype(np.float32), header, overwrite=True)
+        images.append(image)
+        variance = ps1_cutout(*files['center'], files['stack.wt'], name + '.var.fits', force) if 'stack.wt' in files else None
+        if variance is None:
+            weights.append(None)
+            continue
+        variance_data = fits.getdata(variance).astype(float)
+        weight = np.where(good & np.isfinite(variance_data) & (variance_data > 0), 1. / np.where(variance_data > 0, variance_data, 1.), 0.).astype(np.float32)
+        fits.writeto(name + '.weight.fits', weight, header, overwrite=True)
+        weights.append(name + '.weight.fits')
+    if not images:
+        print('no PS1 coverage at {} {} in {}'.format(_ra, _dec, _band))
         return []
     return images + weights if all(weights) else images
 

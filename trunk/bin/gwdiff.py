@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 from argparse import ArgumentParser
 from datetime import datetime, timedelta
 
@@ -30,6 +31,7 @@ MIN_COVERAGE = 0.5
 COVERAGE_TOLERANCE = 0.05
 LIMIT_NSIGMA = 3.
 GW_TRIPLET_SIZE = 4. * u.arcmin
+UPLOAD_MARKER = os.path.join(lsc.util.workdirectory, 'gwdiff_upload_since')
 
 
 def run(cmd, timeout, cwd=None):
@@ -45,11 +47,14 @@ def query(sql):
     return lsc.mysqldef.query([sql], lsc.myloopdef.conn)
 
 
-def science_images(start, end, targetids):
-    sql = ('select targetid, filter, filepath, filename, exptime, dec0 from photlco where filetype=1 and instrument like "fa%" '
-           'and quality!=1 and dayobs>="{}" and dayobs<="{}"'.format(start, end))
+def science_images(start, end, targetids, proposals):
+    sql = ('select photlco.targetid, photlco.filter, photlco.filepath, photlco.filename, photlco.exptime, photlco.dec0 '
+           'from photlco left join photlcoraw on photlcoraw.filename=photlco.filename where photlco.filetype=1 '
+           'and photlco.instrument like "fa%" and photlco.quality!=1 and photlco.dayobs>="{}" and photlco.dayobs<="{}"'.format(start, end))
     if targetids:
-        sql += ' and targetid in ({})'.format(','.join(str(int(t)) for t in targetids))
+        sql += ' and photlco.targetid in ({})'.format(','.join(str(int(t)) for t in targetids))
+    if proposals:
+        sql += ' and photlcoraw.propid in ({})'.format(','.join('"{}"'.format(p) for p in proposals))
     return query(sql)
 
 
@@ -111,7 +116,7 @@ def archive_template(header, filt, event_time, science_depth, depth_factor):
     authtoken = {'Authorization': 'Token ' + os.environ['LCO_API_KEY']} if os.environ.get('LCO_API_KEY') else {}
     center = WCS(header).celestial.pixel_to_world_values(header['NAXIS1'] / 2., header['NAXIS2'] / 2.)
     frames = get_metadata(authtoken, limit=1000, covers='POINT({:.6f} {:.6f})'.format(float(center[0]), float(center[1])),
-                          FILTER=filt, RLEVEL=91, OBSTYPE='EXPOSE', public=True,
+                          FILTER=filt, RLEVEL=91, OBSTYPE='EXPOSE',
                           start=ARCHIVE_START, end=event_time.isot)
     grid = footprint_grid(header)
     candidates = []
@@ -240,24 +245,43 @@ def difference_limit(path, sigma):
 
 if __name__ == '__main__':
     parser = ArgumentParser(description='Subtract the template (LCO archive, PS1, DECam, SDSS) that best covers recent Sinistro images of GW follow-up galaxies')
-    parser.add_argument('--days', type=float, default=3., help='how many days back to look for new images')
-    parser.add_argument('--targetid', type=int, nargs='+', help='process these pipeline target ids instead of the GW targets found in SNEx')
-    parser.add_argument('--event-time', help='GW event time (ISO) to use instead of the one in SNEx, e.g. with --targetid')
+    parser.add_argument('-e', '--epoch', help='dayobs or range of dayobs to process, e.g. 20261201-20261210')
+    parser.add_argument('--days', type=float, default=3., help='how many days back to look for new images when -e is not given')
+    parser.add_argument('--proposal', nargs='+', help='only process images taken under these LCO proposal ids')
+    parser.add_argument('-n', '--name', help='process this target instead of the GW targets found in SNEx')
+    parser.add_argument('--event-time', help='GW event time (ISO) to use instead of the one in SNEx, e.g. with -n')
     parser.add_argument('--depth-factor', type=float, default=1., help='minimum LCO archive template depth (exposure x mirror area) relative to the science image')
     parser.add_argument('--uploadtosnex', action='store_true', help='upload the photometry and image triplet of the best difference image to SNEx')
     parser.add_argument('-t', '--timeout', type=float, default=3600., help='maximum time for each pipeline command in seconds')
     args = parser.parse_args()
 
-    if (not args.targetid or args.uploadtosnex or not args.event_time) and not format_for_snex.configured():
+    targetids = None
+    if args.name:
+        targetid = lsc.mysqldef.gettargetid(args.name, '', '', lsc.myloopdef.conn)
+        if not targetid:
+            raise SystemExit('no target named {} in the pipeline database'.format(args.name))
+        targetids = [targetid]
+
+    if (not targetids or args.uploadtosnex or not args.event_time) and not format_for_snex.configured():
         raise RuntimeError('SNEX_URL and SNEX_API_TOKEN must be set to find GW targets, event times or upload to SNEx')
 
-    now = datetime.utcnow()
-    start = (now - timedelta(days=args.days)).strftime('%Y%m%d')
-    end = (now + timedelta(days=1)).strftime('%Y%m%d')
+    started = time.time()
+    try:
+        with open(UPLOAD_MARKER) as f:
+            uploaded_since = float(f.read().strip())
+    except (IOError, OSError, ValueError):
+        uploaded_since = 0.
+
+    if args.epoch:
+        start, end = args.epoch.split('-')[0], args.epoch.split('-')[-1]
+    else:
+        now = datetime.utcnow()
+        start = (now - timedelta(days=args.days)).strftime('%Y%m%d')
+        end = (now + timedelta(days=1)).strftime('%Y%m%d')
     epoch = start + '-' + end
 
     images = {}
-    for image in science_images(start, end, args.targetid):
+    for image in science_images(start, end, targetids, args.proposal):
         if image['filter'] in lsc.sites.filterst1:
             images.setdefault((image['targetid'], image['filter']), []).append(image)
 
@@ -265,55 +289,67 @@ if __name__ == '__main__':
     best = []
     extras = {}
     for targetid, filt in sorted(images):
-        if targetid not in galaxies:
-            galaxies[targetid] = None if args.targetid and args.event_time else gw_galaxy_id(targetid)
-        if not args.targetid and galaxies[targetid] is None:
-            continue
-        band = lsc.sites.filterst1[filt]
-        group = images[(targetid, filt)]
-        first = group[0]
-        print('#### target {} filter {}'.format(targetid, filt), flush=True)
-
-        event_time = Time(args.event_time) if args.event_time else gw_event_time(galaxies[targetid]) if galaxies[targetid] else None
-        existing = existing_templates(targetid, filt)
-        sources = []
-        for source in TEMPLATE_ORDER:
-            if source in existing:
-                sources.append(source)
+        try:
+            if targetid not in galaxies:
+                galaxies[targetid] = None if targetids and args.event_time else gw_galaxy_id(targetid)
+            if not targetids and galaxies[targetid] is None:
                 continue
-            frame = None
-            if source == 'LCO':
-                if event_time is None:
-                    print('no GW event time for target {}, skipping LCO archive templates'.format(targetid), flush=True)
+            band = lsc.sites.filterst1[filt]
+            group = images[(targetid, filt)]
+            first = group[0]
+            print('#### target {} filter {}'.format(targetid, filt), flush=True)
+
+            event_time = Time(args.event_time) if args.event_time else gw_event_time(galaxies[targetid]) if galaxies[targetid] else None
+            existing = existing_templates(targetid, filt)
+            sources = []
+            for source in TEMPLATE_ORDER:
+                if source in existing:
+                    sources.append(source)
                     continue
-                science_depth = max(float(image['exptime']) for image in group)
-                frame = archive_template(science_header(first), filt, event_time, science_depth, args.depth_factor)
-                if frame is None:
-                    print('no pre-event LCO archive frame deep enough for target {} filter {}'.format(targetid, filt), flush=True)
+                frame = None
+                if source == 'LCO':
+                    if event_time is None:
+                        print('no GW event time for target {}, skipping LCO archive templates'.format(targetid), flush=True)
+                        continue
+                    science_depth = max(float(image['exptime']) for image in group)
+                    frame = archive_template(science_header(first), filt, event_time, science_depth, args.depth_factor)
+                    if frame is None:
+                        print('no pre-event LCO archive frame deep enough for target {} filter {}'.format(targetid, filt), flush=True)
+                        continue
+                elif not survey_available(source, float(first['dec0']), band):
                     continue
-            elif not survey_available(source, float(first['dec0']), band):
+                if ingest_template(targetid, filt, band, first, source, args.timeout, frame):
+                    sources.append(source)
+                else:
+                    print('no {} template available for target {} filter {}'.format(source, targetid, filt), flush=True)
+            if not sources:
+                print('no template available for target {} filter {}'.format(targetid, filt), flush=True)
                 continue
-            if ingest_template(targetid, filt, band, first, source, args.timeout, frame):
-                sources.append(source)
-            else:
-                print('no {} template available for target {} filter {}'.format(source, targetid, filt), flush=True)
-        if not sources:
-            print('no template available for target {} filter {}'.format(targetid, filt), flush=True)
-            continue
 
-        run(['lscloop.py', '--targetid', str(targetid), '-T', 'fa', '-e', epoch, '-f', band, '-s', 'cosmic'], args.timeout)
-        for source in sources:
-            subtract(targetid, band, source, epoch, args.timeout)
+            run(['lscloop.py', '--targetid', str(targetid), '-T', 'fa', '-e', epoch, '-f', band, '-s', 'cosmic'], args.timeout)
+            for source in sources:
+                subtract(targetid, band, source, epoch, args.timeout)
 
-        for science in group:
-            chosen = best_difference(science, sources)
-            if chosen:
-                coverage, badness, sigma, path = chosen
-                diff = os.path.basename(path)
-                print('{:g} sigma limit for {}: {}'.format(LIMIT_NSIGMA, diff, difference_limit(path, sigma)), flush=True)
-                best.append(diff)
-                extras[diff] = {'coverage': round(coverage, 3), 'badness': round(float(badness), 3) if np.isfinite(badness) else None}
+            for science in group:
+                chosen = best_difference(science, sources)
+                if chosen:
+                    coverage, badness, sigma, path = chosen
+                    if args.uploadtosnex and os.path.getmtime(path) < uploaded_since:
+                        continue
+                    diff = os.path.basename(path)
+                    print('{:g} sigma limit for {}: {}'.format(LIMIT_NSIGMA, diff, difference_limit(path, sigma)), flush=True)
+                    best.append(diff)
+                    extras[diff] = {'coverage': round(coverage, 3), 'badness': round(float(badness), 3) if np.isfinite(badness) else None}
+        except format_for_snex.SNExAuthError:
+            raise
+        except Exception as e:
+            print('gwdiff failed for target {} filter {}: {}'.format(targetid, filt, e), flush=True)
 
-    if args.uploadtosnex and best:
-        format_for_snex.upload_photometry(best, final=True)
-        format_for_snex.upload_difference_images(best, size=GW_TRIPLET_SIZE, extras=extras, candidates=True)
+    if args.uploadtosnex:
+        failed = []
+        if best:
+            failed = format_for_snex.upload_photometry(best, final=True)
+            failed += format_for_snex.upload_difference_images(best, size=GW_TRIPLET_SIZE, extras=extras, candidates=True)
+        if not failed:
+            with open(UPLOAD_MARKER, 'w') as f:
+                f.write(str(started))

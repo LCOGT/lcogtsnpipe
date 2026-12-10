@@ -2,6 +2,7 @@ from astropy.io import fits
 import io
 import os
 import requests
+import time
 from urllib.parse import urlencode
 import numpy as np
 import lsc
@@ -17,6 +18,11 @@ PS1_FILENAMES_URL = 'https://ps1images.stsci.edu/cgi-bin/ps1filenames.py'
 PS1_CUTOUT_URL = 'https://ps1images.stsci.edu/cgi-bin/fitscut.cgi'
 PS1_PIXSCALE = 0.25
 PS1_CUTOUT_SIZE = 6400
+SDSS_GRID_HALF = 13. / 60.
+SDSS_SEARCH_RADIUS = 2.
+SDSS_MAX_FIELDS = 12
+DOWNLOAD_RETRIES = 4
+DOWNLOAD_RETRY_WAIT = 10
 
 def jd2date(inputjd):
  jd0 = 2451544.5 # On Jan 1, 2000 00:00:00
@@ -177,55 +183,31 @@ def downloadsdss(_ra,_dec,_band,_radius=20, force=False):
     from astroquery.sdss import SDSS
     from astropy import coordinates as coords
     import astropy.units as u
-    from astropy.io import fits
-    import os
-    import sys
-    import string
-    import numpy as np
     from scipy import interpolate
-    pos = coords.SkyCoord(ra=float(_ra)*u.deg,dec=float(_dec)*u.deg)
-    print('pos =', pos)
-    xid = SDSS.query_region(pos, spectro=False, width=2*_radius*u.arcsec, height=2*_radius*u.arcsec)
-    print(xid)
-    if xid:
-       pointing=[]
-       for i in xid:
-          if i['run'] > 300:
-             if (i['run'],i['camcol'],i['field']) not in pointing:
-                pointing.append((i['run'],i['camcol'],i['field']))
-       # if too many pointing, take only first 40
-       if len(pointing) > 50:
-          nn=50
-       else: 
-          nn=len(pointing)
-       filevec=[]
-       print(len(pointing))
-       for run, camcol, field in pointing[:nn]:
-          #  naomaggie image
-          output1 = _band+'_SDSS_'+str(run)+'_'+str(camcol)+'_'+str(field)+'.fits'
-          #  image in count
-          output2 = _band+'_SDSS_'+str(run)+'_'+str(camcol)+'_'+str(field)+'c.fits'
-          #  weight image
-          output3 = _band+'_SDSS_'+str(run)+'_'+str(camcol)+'_'+str(field)+'.weight.fits'
-          #  sky image
-          output4 = _band+'_SDSS_'+str(run)+'_'+str(camcol)+'_'+str(field)+'.sky.fits'
-          if os.path.isfile(output1) and not force:
-              print('already downloaded', output1)
-              filevec.append(output2)
-              filevec.append(output3)
-              continue
+    grid = [(float(_ra) + i * SDSS_GRID_HALF / np.cos(np.radians(float(_dec))), float(_dec) + j * SDSS_GRID_HALF)
+            for j in [0, -1, 1] for i in [0, -1, 1]]
+    used = []
+    filevec = []
+    while grid and len(used) < SDSS_MAX_FIELDS:
+       point = coords.SkyCoord(ra=grid[0][0]*u.deg, dec=grid[0][1]*u.deg)
+       print('pos =', point)
+       xid = SDSS.query_region(point, spectro=False, radius=SDSS_SEARCH_RADIUS*u.arcmin)
+       fields = [] if xid is None else sorted({(int(i['run']), int(i['camcol']), int(i['field'])) for i in xid if i['run'] > 300} - set(used))
+       if not fields:
+          print('no SDSS field covers', point)
+          grid.pop(0)
+          continue
+       run, camcol, field = fields[0]
+       used.append((run, camcol, field))
+       output1 = _band+'_SDSS_'+str(run)+'_'+str(camcol)+'_'+str(field)+'.fits'
+       output2 = _band+'_SDSS_'+str(run)+'_'+str(camcol)+'_'+str(field)+'c.fits'
+       output3 = _band+'_SDSS_'+str(run)+'_'+str(camcol)+'_'+str(field)+'.weight.fits'
+       output4 = _band+'_SDSS_'+str(run)+'_'+str(camcol)+'_'+str(field)+'.sky.fits'
+       if os.path.isfile(output2) and not force:
+          print('already downloaded', output1)
+       else:
           im = SDSS.get_images(run=run, camcol=camcol, field=field, band=_band, cache=True)
-          if os.path.isfile(output1):
-             os.system('rm '+output1)
-          if os.path.isfile(output2):
-             os.system('rm '+output2)
-          if os.path.isfile(output3):
-             os.system('rm '+output3)
-          if os.path.isfile(output4):
-             os.system('rm '+output4)
-          im[0].writeto(output1)
-#         im[0][0].writeto(output2)
-
+          im[0].writeto(output1, overwrite=True)
           FITS_file = fits.open(output1)
           new_header = FITS_file[0].header
           camcol     = FITS_file[0].header['CAMCOL']  # camcol
@@ -243,9 +225,8 @@ def downloadsdss(_ra,_dec,_band,_radius=20, force=False):
           xinterp    = xinterp[:,0]
           yinterp    = FITS_file[2].data['YINTERP'].transpose()
           yinterp    = yinterp[:,0]
-          sky_function = interpolate.interp2d(np.arange(allsky.shape[1]),\
-                                              np.arange(allsky.shape[0]), allsky, kind='linear')
-          sky_image    = sky_function(yinterp, xinterp) # in counts
+          sky_function = interpolate.RectBivariateSpline(np.arange(allsky.shape[0]), np.arange(allsky.shape[1]), allsky, kx=1, ky=1)
+          sky_image    = sky_function(xinterp, yinterp) # in counts
           calib     = FITS_file[1].data #  nanomaggies per count
           calib_image = np.empty_like(frame_image)
           for i in np.arange(calib_image.shape[1]):
@@ -254,7 +235,7 @@ def downloadsdss(_ra,_dec,_band,_radius=20, force=False):
           dn_image        = frame_image / calib_image  # + sky_image # counts
           dn_err_image    = np.sqrt((dn_image + sky_image)/ gain + dark_var)
           # frame_image_err = dn_err_image * calib_image  converts to nanomaggies
-          
+       
           frame_weight = 1 / ((dn_err_image)**2)
           new_header['SKYLEVEL']  = np.mean(sky_image)
           #  save image in count
@@ -263,11 +244,12 @@ def downloadsdss(_ra,_dec,_band,_radius=20, force=False):
           fits.writeto(output3, frame_weight.transpose(), new_header,overwrite=True)
           #  save sky image 
           fits.writeto(output4, sky_image.transpose(), new_header,overwrite=True)
-          filevec.append(output2)
-          filevec.append(output3)
-       return filevec
-    else:
-       return ''
+       filevec.append(output2)
+       filevec.append(output3)
+       wcs = WCS(fits.getheader(output2))
+       grid = [p for p in grid if not coords.SkyCoord(ra=p[0]*u.deg, dec=p[1]*u.deg).contained_by(wcs)]
+    print('SDSS fields used:', used)
+    return filevec if filevec else ''
 
 def sdss_swarp(imglist,_telescope='spectral',_ra='',_dec='',output='', objname='',survey='sloan',combine_type='MEDIAN', show=False):
     import re
@@ -675,11 +657,22 @@ def downloadPS1(homedir,filename):
 ################################################################################################################
 
 
+def get_with_retries(url):
+    for attempt in range(1, DOWNLOAD_RETRIES + 1):
+        try:
+            return requests.get(url, timeout=600)
+        except requests.exceptions.ConnectionError as e:
+            if attempt == DOWNLOAD_RETRIES:
+                raise
+            print('download attempt {} of {} failed ({}), retrying in {} s'.format(attempt, DOWNLOAD_RETRIES, e, DOWNLOAD_RETRY_WAIT))
+            time.sleep(DOWNLOAD_RETRY_WAIT)
+
+
 def legacy_cutout(ra, dec, band, output, force=False):
     weight_output = output.replace('.fits', '.weight.fits')
     if force or not os.path.isfile(output):
         params = {'ra': ra, 'dec': dec, 'pixscale': DECAM_PIXSCALE, 'size': DECAM_TILE_SIZE, 'bands': band, 'layer': 'ls-dr10'}
-        response = requests.get('https://www.legacysurvey.org/viewer/fits-cutout?' + urlencode(params) + '&invvar', timeout=600)
+        response = get_with_retries('https://www.legacysurvey.org/viewer/fits-cutout?' + urlencode(params) + '&invvar')
         if response.status_code != 200 or not response.content.startswith(b'SIMPLE'):
             print('no DECam cutout: HTTP {}'.format(response.status_code))
             return None, None
@@ -714,7 +707,7 @@ def download_decam(_ra, _dec, _band, force=False):
 def ps1_cutout(ra, dec, filename, output, force=False):
     if force or not os.path.isfile(output):
         params = {'ra': ra, 'dec': dec, 'size': PS1_CUTOUT_SIZE, 'format': 'fits', 'red': filename}
-        response = requests.get(PS1_CUTOUT_URL, params=params, timeout=600)
+        response = get_with_retries(PS1_CUTOUT_URL + '?' + urlencode(params))
         if response.status_code != 200 or not response.content.startswith(b'SIMPLE'):
             print('no PS1 cutout of {}: HTTP {}'.format(filename, response.status_code))
             return None

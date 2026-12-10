@@ -14,13 +14,22 @@ from astropy.nddata import Cutout2D
 from astropy.time import Time
 from astropy.visualization import ZScaleInterval
 from astropy.wcs import WCS
+from astropy.wcs.utils import proj_plane_pixel_scales
 from matplotlib.figure import Figure
 from reproject import reproject_interp
+import sep
 
 import lsc
 
 DEFAULT_GROUPIDCODE = 1703768065789
 AUTO_UPLOAD_MARKER = os.path.join(lsc.util.workdirectory, 'snex_auto_upload_since')
+TRIPLET_SIZE = 1.8 * u.arcmin
+TRIPLET_GAP = 0.02
+CANDIDATE_NSIGMA = 5.
+CANDIDATE_MINAREA = 5
+CANDIDATE_MAX_ELONGATION = 2.
+CANDIDATE_DIPOLE_FWHM = 2.
+CANDIDATE_MAX = 20
 _conn = None
 _auth = None
 _warned = False
@@ -151,6 +160,8 @@ def photometry_value(row):
         'dapmag': measured(row['dapmag']),
         'background_subtracted': row['filetype'] == 3,
     }
+    if value['background_subtracted'] and value['magnitude'] is None:
+        value['limit'] = measured(row['limmag'])
     try:
         response = requests.get('https://archive-api.lco.global/frames/',
                                 params={'basename_exact': value['basename'], 'include_related_frames': False},
@@ -261,27 +272,79 @@ def _image(path):
         return hdu.data.astype(float), WCS(hdu.header).celestial
 
 
-def triplet_png(row, value):
+def triplet_panels(row, value, size):
     science = _query('select photlco.filepath, photlco.filename from photpairing join photlco '
                      'on photlco.filename=photpairing.namein where photpairing.nameout="{}"'.format(row['filename']))[0]
     target = _query('select ra0, dec0 from targets where id={:d}'.format(int(row['targetid'])))[0]
     data, wcs = _image(science['filepath'] + science['filename'])
-    cutout = Cutout2D(data, SkyCoord(float(target['ra0']), float(target['dec0']), unit='deg'), 1.8 * u.arcmin,
+    cutout = Cutout2D(data, SkyCoord(float(target['ra0']), float(target['dec0']), unit='deg'), size,
                       wcs=wcs, mode='partial', fill_value=np.nan)
     panels = [cutout.data] + [reproject_interp(_image(value[key]), cutout.wcs, shape_out=cutout.shape, return_footprint=False)
                               for key in ('template_image', 'difference_image')]
-    fig = Figure(figsize=(9, 3))
-    for ax, panel, title in zip(fig.subplots(1, 3), panels, ('Science', 'Template', 'Difference')):
-        vmin, vmax = ZScaleInterval().get_limits(panel[np.isfinite(panel)])
+    return panels, cutout.wcs
+
+
+def triplet_png(panels):
+    fig = Figure(figsize=(3 * (1 + TRIPLET_GAP) - TRIPLET_GAP, 1), dpi=600, facecolor='white')
+    fig.subplots_adjust(left=0, right=1, bottom=0, top=1, wspace=TRIPLET_GAP)
+    for ax, panel in zip(fig.subplots(1, 3), panels):
+        finite = np.isfinite(panel) & (np.abs(panel) > 1e-20)
+        vmin, vmax = ZScaleInterval().get_limits(panel[finite]) if finite.any() else (0, 1)
         ax.imshow(panel, origin='lower', cmap='gray', vmin=vmin, vmax=vmax)
-        ax.set_title(title)
         ax.axis('off')
     buffer = io.BytesIO()
-    fig.savefig(buffer, format='png', bbox_inches='tight')
+    fig.savefig(buffer, format='png', facecolor='white')
     return buffer.getvalue()
 
 
-def upload_difference_images(filenames):
+def triplet_layout(size):
+    width = 1. / (3 + 2 * TRIPLET_GAP)
+    return {'size_arcmin': round(size.to(u.arcmin).value, 3), 'panel_width': width,
+            'panel_left': [k * (1 + TRIPLET_GAP) * width for k in range(3)]}
+
+
+def find_candidates(diff, wcs, row):
+    valid = np.isfinite(diff) & (np.abs(diff) > 1e-20)
+    if valid.sum() < 100:
+        return []
+    pixels = diff[valid]
+    median = np.median(pixels)
+    sigma = 1.4826 * np.median(np.abs(pixels - median))
+    if not sigma > 0:
+        return []
+    data = np.ascontiguousarray(np.where(valid, diff - median, 0.), dtype=np.float64)
+    mask = np.ascontiguousarray(~valid)
+    pixscale = float(np.mean(np.abs(proj_plane_pixel_scales(wcs))) * 3600.)
+    fwhm = measured(row['fwhm'])
+    radius = fwhm / pixscale if fwhm else 3.
+    zeropoint, exptime = measured(row['zn']), row['exptime']
+    sources = sep.extract(data, CANDIDATE_NSIGMA, err=sigma, mask=mask, minarea=CANDIDATE_MINAREA)
+    negatives = sep.extract(-data, CANDIDATE_NSIGMA, err=sigma, mask=mask, minarea=CANDIDATE_MINAREA)
+    ny, nx = diff.shape
+    candidates = []
+    for source in sources:
+        if source['flag'] & sep.OBJ_TRUNC or not source['b'] > 0 or source['a'] / source['b'] > CANDIDATE_MAX_ELONGATION:
+            continue
+        if len(negatives) and np.min(np.hypot(negatives['x'] - source['x'], negatives['y'] - source['y'])) < CANDIDATE_DIPOLE_FWHM * radius:
+            continue
+        flux, fluxerr, _ = sep.sum_circle(data, [source['x']], [source['y']], radius, err=sigma, mask=mask)
+        if not flux[0] > 0:
+            continue
+        ra, dec = wcs.pixel_to_world_values(source['x'], source['y'])
+        good_zeropoint = zeropoint is not None and exptime
+        candidates.append({
+            'ra': round(float(ra), 6),
+            'dec': round(float(dec), 6),
+            'mag': round(float(-2.5 * np.log10(flux[0] / exptime) + zeropoint), 3) if good_zeropoint else None,
+            'error': round(float(1.0857 * fluxerr[0] / flux[0]), 3),
+            'snr': round(float(flux[0] / fluxerr[0]), 1),
+            'x': round(float((source['x'] + 0.5) / nx), 4),
+            'y': round(float(1. - (source['y'] + 0.5) / ny), 4),
+        })
+    return sorted(candidates, key=lambda c: -c['snr'])[:CANDIDATE_MAX]
+
+
+def upload_difference_images(filenames, size=TRIPLET_SIZE, extras=None, candidates=False):
     if not configured():
         raise RuntimeError('SNEX_URL and SNEX_API_TOKEN must be set to upload images to SNEx')
     targets, posted, failed = {}, 0, []
@@ -294,14 +357,20 @@ def upload_difference_images(filenames):
             target_id, standard = get_target(row['targetid'], targets)
             value = photometry_value(row)
             product_id = os.path.basename(value['difference_image']).split('.fits')[0]
-            png = triplet_png(row, value)
-            params = {'target': target_id, 'data_product_type': 'difference_image', 'product_id': product_id}
+            panels, wcs = triplet_panels(row, value, size)
+            png = triplet_png(panels)
+            extra_data = dict(triplet_layout(size), template_source=value.get('template_source'), limit=value.get('limit'),
+                              **(extras or {}).get(filename, {}))
+            if candidates:
+                extra_data['candidates'] = find_candidates(panels[2], wcs, row)
+            params = {'target': target_id, 'data_product_type': 'difference_image', 'product_id': product_id,
+                      'extra_data': json.dumps(extra_data)}
 
             def post(groups):
                 return _api('POST', '/api/dataproducts/', files={'file': (product_id + '.png', png, 'image/png')},
                             data=_with_groups(params, groups, encode=True))
-            if not _post_with_groups(photometry_groups(row), post).get('already_posted'):
-                posted += 1
+            _post_with_groups(photometry_groups(row), post)
+            posted += 1
         except (requests.ConnectionError, requests.Timeout, SNExAuthError):
             raise
         except Exception as e:

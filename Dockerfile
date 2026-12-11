@@ -69,9 +69,11 @@ RUN case "$(uname -m)" in \
         && tar -xzvf "ds9.${DS9_PKG}.8.8.tar.gz" -C /usr/local/bin \
         && rm -f "ds9.${DS9_PKG}.8.8.tar.gz"
 
-RUN wget http://cdsarc.u-strasbg.fr/ftp/pub/sw/cdsclient.tar.gz \
+RUN (wget -O cdsclient.tar.gz https://cdsarc.cds.unistra.fr/ftp/pub/sw/cdsclient.tar.gz \
+        || wget -O cdsclient.tar.gz https://mirrors.mit.edu/macports/distfiles/cdsclient/cdsclient-3.84.tar.gz) \
         && tar -xzvf cdsclient.tar.gz -C /usr/src && rm cdsclient.tar.gz \
-        && cd /usr/src/cdsclient-* && ./configure && make && make install
+        && cd /usr/src/cdsclient-* && ./configure && make && make install \
+        && sed -i 's#http://\$site#https://$site#g' /usr/local/bin/vizquery
 
 RUN cd / \
         && git clone https://github.com/acbecker/hotpants.git \

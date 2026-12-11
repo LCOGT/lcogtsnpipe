@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta
 import os
+import shlex
 import time
 import lsc
 import subprocess
@@ -75,6 +76,12 @@ def run_cmd(cmd, logfile=None, timeout=3600):
             print(f.read())
         raise e
 
+
+def measure_sn(cmd, cmd_tel, obj, tel, logfile, timeout, redo=False):
+    run_cmd(cmd_tel + (' -F' if redo else ' -b psfmag') + ' -s psfmag -n ' + shlex.quote(obj) + commandsn.get(obj, ''),
+            logfile, timeout)
+    run_cmd(cmd + (' -F' if redo else ' -b mag') + ' -s mag -n ' + shlex.quote(obj) + ' -T ' + tel, logfile, timeout)
+
 ###########################################################
 if __name__ == "__main__":
     start = time.time()
@@ -142,11 +149,25 @@ if __name__ == "__main__":
             run_cmd(basecmd + ' -b zcat -s zcat -F --cutmag 6 --field apass -n ' + obj + ' -T ' + tel, logfile, args.timeout)
             if obj not in standard:
                 # compute psf & apparent magnitudes
-                run_cmd(basecmd_tel + ' -b psfmag -s psfmag -n ' + obj + commandsn.get(obj, ''), logfile, args.timeout)
-                run_cmd(basecmd + ' -b mag -s mag -n ' + obj + ' -T ' + tel, logfile, args.timeout)
+                measure_sn(basecmd, basecmd_tel, obj, tel, logfile, args.timeout)
     
     if args.uploadtosnex:
         run_cmd(basecmd_tel + ' --uploadtosnex auto', logfile, args.timeout)
+        try:
+            shifted = lsc.format_for_snex.sync_coordinates(datetime.utcnow() - timedelta(1))
+            for targetid in shifted:
+                frames = lsc.mysqldef.query(['select objname, dayobs, filename from photlco where targetid={:d} and filetype=1 '
+                                             'and dayobs is not null order by dayobs'.format(targetid)], lsc.myloopdef.conn)
+                if not frames:
+                    continue
+                obj = frames[-1]['objname']
+                redocmd = 'lscloop.py -e {}-{} --targetid {:d}'.format(frames[0]['dayobs'], frames[-1]['dayobs'], targetid)
+                for tel in telescopes:
+                    measure_sn(redocmd, redocmd + ' -T ' + tel + ' --max_apercorr 2', obj, tel, logfile, args.timeout, redo=True)
+                lsc.format_for_snex.upload_photometry([frame['filename'] for frame in frames], final=False, incremental=False)
+                run_cmd(redocmd + ' -s fpack', logfile, args.timeout)
+        except (RuntimeError, OSError) as e:
+            print('Coordinate sync failed: {}'.format(e))
 
     epoch_to_fpack = datetime.strftime(datetime.utcnow() - timedelta(31), '%Y%m%d')
     run_cmd('lscloop.py -e {} -s fpack'.format(epoch_to_fpack), logfile, args.timeout)

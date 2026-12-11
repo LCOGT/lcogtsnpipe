@@ -1930,7 +1930,7 @@ def run_merge(imglist, _redu=False):
 
 ########################################################################################
 
-def run_ingestsloan(imglist,imgtype = 'sloan', ps1frames='', show=False, force=False):
+def run_ingestsloan(imglist,imgtype = 'sloan', ps1frames='', show=False, force=False, targetid=None, tel='fa', filt=''):
     command = 'lscingestsloan.py ' + ' '.join(imglist)
     if imgtype != 'sloan':
         command += ' --type ' + imgtype
@@ -1940,6 +1940,8 @@ def run_ingestsloan(imglist,imgtype = 'sloan', ps1frames='', show=False, force=F
         command += ' --show'
     if force:
         command += ' -F'
+    if targetid and filt:
+        command += ' --targetid {} --tel {} --filter {}'.format(targetid, tel, filt)
     print(command)
     os.system(command)
 

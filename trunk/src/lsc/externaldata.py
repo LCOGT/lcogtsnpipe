@@ -1,9 +1,28 @@
 from astropy.io import fits
+import io
 import os
+import requests
+import time
+from urllib.parse import urlencode
 import numpy as np
 import lsc
 import datetime
 from astropy.table import Table
+from astropy.wcs import WCS
+
+DECAM_PIXSCALE = 0.387
+DECAM_TILE_SIZE = 1700
+DECAM_TILE_STEP = 0.15
+DECAM_SKY_NSIGMA = 10.
+PS1_FILENAMES_URL = 'https://ps1images.stsci.edu/cgi-bin/ps1filenames.py'
+PS1_CUTOUT_URL = 'https://ps1images.stsci.edu/cgi-bin/fitscut.cgi'
+PS1_PIXSCALE = 0.25
+PS1_CUTOUT_SIZE = 6400
+SDSS_GRID_HALF = 13. / 60.
+SDSS_SEARCH_RADIUS = 2.
+SDSS_MAX_FIELDS = 12
+DOWNLOAD_RETRIES = 4
+DOWNLOAD_RETRY_WAIT = 10
 
 def jd2date(inputjd):
  jd0 = 2451544.5 # On Jan 1, 2000 00:00:00
@@ -164,55 +183,31 @@ def downloadsdss(_ra,_dec,_band,_radius=20, force=False):
     from astroquery.sdss import SDSS
     from astropy import coordinates as coords
     import astropy.units as u
-    from astropy.io import fits
-    import os
-    import sys
-    import string
-    import numpy as np
     from scipy import interpolate
-    pos = coords.SkyCoord(ra=float(_ra)*u.deg,dec=float(_dec)*u.deg)
-    print('pos =', pos)
-    xid = SDSS.query_region(pos, spectro=False, width=2*_radius*u.arcsec, height=2*_radius*u.arcsec)
-    print(xid)
-    if xid:
-       pointing=[]
-       for i in xid:
-          if i['run'] > 300:
-             if (i['run'],i['camcol'],i['field']) not in pointing:
-                pointing.append((i['run'],i['camcol'],i['field']))
-       # if too many pointing, take only first 40
-       if len(pointing) > 50:
-          nn=50
-       else: 
-          nn=len(pointing)
-       filevec=[]
-       print(len(pointing))
-       for run, camcol, field in pointing[:nn]:
-          #  naomaggie image
-          output1 = _band+'_SDSS_'+str(run)+'_'+str(camcol)+'_'+str(field)+'.fits'
-          #  image in count
-          output2 = _band+'_SDSS_'+str(run)+'_'+str(camcol)+'_'+str(field)+'c.fits'
-          #  weight image
-          output3 = _band+'_SDSS_'+str(run)+'_'+str(camcol)+'_'+str(field)+'.weight.fits'
-          #  sky image
-          output4 = _band+'_SDSS_'+str(run)+'_'+str(camcol)+'_'+str(field)+'.sky.fits'
-          if os.path.isfile(output1) and not force:
-              print('already downloaded', output1)
-              filevec.append(output2)
-              filevec.append(output3)
-              continue
+    grid = [(float(_ra) + i * SDSS_GRID_HALF / np.cos(np.radians(float(_dec))), float(_dec) + j * SDSS_GRID_HALF)
+            for j in [0, -1, 1] for i in [0, -1, 1]]
+    used = []
+    filevec = []
+    while grid and len(used) < SDSS_MAX_FIELDS:
+       point = coords.SkyCoord(ra=grid[0][0]*u.deg, dec=grid[0][1]*u.deg)
+       print('pos =', point)
+       xid = SDSS.query_region(point, spectro=False, radius=SDSS_SEARCH_RADIUS*u.arcmin)
+       fields = [] if xid is None else sorted({(int(i['run']), int(i['camcol']), int(i['field'])) for i in xid if i['run'] > 300} - set(used))
+       if not fields:
+          print('no SDSS field covers', point)
+          grid.pop(0)
+          continue
+       run, camcol, field = fields[0]
+       used.append((run, camcol, field))
+       output1 = _band+'_SDSS_'+str(run)+'_'+str(camcol)+'_'+str(field)+'.fits'
+       output2 = _band+'_SDSS_'+str(run)+'_'+str(camcol)+'_'+str(field)+'c.fits'
+       output3 = _band+'_SDSS_'+str(run)+'_'+str(camcol)+'_'+str(field)+'.weight.fits'
+       output4 = _band+'_SDSS_'+str(run)+'_'+str(camcol)+'_'+str(field)+'.sky.fits'
+       if os.path.isfile(output2) and not force:
+          print('already downloaded', output1)
+       else:
           im = SDSS.get_images(run=run, camcol=camcol, field=field, band=_band, cache=True)
-          if os.path.isfile(output1):
-             os.system('rm '+output1)
-          if os.path.isfile(output2):
-             os.system('rm '+output2)
-          if os.path.isfile(output3):
-             os.system('rm '+output3)
-          if os.path.isfile(output4):
-             os.system('rm '+output4)
-          im[0].writeto(output1)
-#         im[0][0].writeto(output2)
-
+          im[0].writeto(output1, overwrite=True)
           FITS_file = fits.open(output1)
           new_header = FITS_file[0].header
           camcol     = FITS_file[0].header['CAMCOL']  # camcol
@@ -230,9 +225,8 @@ def downloadsdss(_ra,_dec,_band,_radius=20, force=False):
           xinterp    = xinterp[:,0]
           yinterp    = FITS_file[2].data['YINTERP'].transpose()
           yinterp    = yinterp[:,0]
-          sky_function = interpolate.interp2d(np.arange(allsky.shape[1]),\
-                                              np.arange(allsky.shape[0]), allsky, kind='linear')
-          sky_image    = sky_function(yinterp, xinterp) # in counts
+          sky_function = interpolate.RectBivariateSpline(np.arange(allsky.shape[0]), np.arange(allsky.shape[1]), allsky, kx=1, ky=1)
+          sky_image    = sky_function(xinterp, yinterp) # in counts
           calib     = FITS_file[1].data #  nanomaggies per count
           calib_image = np.empty_like(frame_image)
           for i in np.arange(calib_image.shape[1]):
@@ -241,7 +235,7 @@ def downloadsdss(_ra,_dec,_band,_radius=20, force=False):
           dn_image        = frame_image / calib_image  # + sky_image # counts
           dn_err_image    = np.sqrt((dn_image + sky_image)/ gain + dark_var)
           # frame_image_err = dn_err_image * calib_image  converts to nanomaggies
-          
+       
           frame_weight = 1 / ((dn_err_image)**2)
           new_header['SKYLEVEL']  = np.mean(sky_image)
           #  save image in count
@@ -250,11 +244,12 @@ def downloadsdss(_ra,_dec,_band,_radius=20, force=False):
           fits.writeto(output3, frame_weight.transpose(), new_header,overwrite=True)
           #  save sky image 
           fits.writeto(output4, sky_image.transpose(), new_header,overwrite=True)
-          filevec.append(output2)
-          filevec.append(output3)
-       return filevec
-    else:
-       return ''
+       filevec.append(output2)
+       filevec.append(output3)
+       wcs = WCS(fits.getheader(output2))
+       grid = [p for p in grid if not coords.SkyCoord(ra=p[0]*u.deg, dec=p[1]*u.deg).contained_by(wcs)]
+    print('SDSS fields used:', used)
+    return filevec if filevec else ''
 
 def sdss_swarp(imglist,_telescope='spectral',_ra='',_dec='',output='', objname='',survey='sloan',combine_type='MEDIAN', show=False):
     import re
@@ -299,16 +294,6 @@ def sdss_swarp(imglist,_telescope='spectral',_ra='',_dec='',output='', objname='
 
     elif survey =='ps1':
        out1 = 'PS1'
-       imglist2=[]
-       for i,img in enumerate(imglist):
-           print(i, img)
-           hdr = fits.open(img[0])
-           if os.path.isfile(re.sub('unconv','unconv_1',img[0])):
-              os.system('rm '+re.sub('unconv','unconv_1',img[0]))
-           fits.writeto(re.sub('unconv','unconv_1',img[0][-43:]),hdr[0].data,hdr[0].header, overwrite=True)
-           imglist2.append(re.sub('unconv','unconv_1',img[0][-43:]))
-           
-       imglist = imglist2
        hdr = fits.getheader(imglist[0])
        _saturate = hdr.get('HIERARCH CELL.SATURATION')
        _filter = str.split(hdr.get('HIERARCH FPA.FILTER'),'.')[0]
@@ -320,6 +305,31 @@ def sdss_swarp(imglist,_telescope='spectral',_ra='',_dec='',output='', objname='
           _ra = hdr.get('RA_DEG')
        if not _dec:
           _dec = hdr.get('DEC_DEG')
+
+    elif survey == 'decam':
+       out1 = 'DECam'
+       for name in imglist:
+          with fits.open(name) as hdulist:
+             data = np.squeeze(hdulist[0].data).astype(float)
+             header = WCS(hdulist[0].header).celestial.to_header()
+          fits.writeto(name, data, header, overwrite=True)
+       hdr = fits.getheader(imglist[0])
+       _filter = os.path.basename(imglist[0]).replace('.fits', '').split('_')[-1]
+       _gain = 1
+       _ron = 0
+       _saturate = 61000
+       _dayobs = '20190101'
+       _mjd = MJDnow(datetime.datetime(2019, 1, 1))
+
+    elif survey == 'lco':
+       out1 = 'LCO'
+       hdr = fits.getheader(imglist[0])
+       _filter = hdr.get('FILTER')
+       _gain = hdr.get('GAIN', 1)
+       _ron = hdr.get('RDNOISE', 0)
+       _saturate = hdr.get('SATURATE', 61000)
+       _dayobs = str(hdr.get('DAY-OBS'))
+       _mjd = hdr.get('MJD-OBS')
 
     #  airmass
     if 'airmass' in hdr:
@@ -338,7 +348,7 @@ def sdss_swarp(imglist,_telescope='spectral',_ra='',_dec='',output='', objname='
        _dateobs = jd2date(_mjd+2400000.5).strftime('%Y-%m-%dT%H:%M:%S.%f')
 
     if not output:
-       output = _telescope+'_'+str(out1)+'_'+str(_dayobs)+'_'+str(_filter)+'_'+objname +'.fits'
+       output = _telescope+'_'+str(out1)+'_'+str(_dayobs)+'_'+str(_filter)+'_'+objname.replace(' ', '') +'.fits'
 
     imgmask = [] 
     skylevel = []
@@ -355,26 +365,22 @@ def sdss_swarp(imglist,_telescope='spectral',_ra='',_dec='',output='', objname='
              if 'SKYLEVEL' in img_header:
                 skylevel.append(img_header['SKYLEVEL'])
     elif survey=='ps1':
-       wtlist = [i for i in imglist if '.wt_' in i]
-       mklist = [i for i in imglist if '.mk_' in i]
-       if len(wtlist):
-          for i,name in enumerate(wtlist):
-             weightimg = re.sub('.wt_','.weight.',name)
-             imgmask.append(weightimg)
-             if re.sub('.wt_','.mk_',name) in mklist:
-                weight_data, weight_header = fits.getdata(name, header=True)
-                mask_data, mask_header = fits.getdata(re.sub('.wt_','.mk_',name), header=True)
-                weight_data = 1/weight_data 
-                weight_fits = fits.PrimaryHDU(header=weight_header, data=weight_data)
-                weight_fits.writeto(weightimg, output_verify='fix', overwrite=True)
-             else:
-                os.system('cp '+name+' '+weightimg)
-       imglist = [j for j in imglist if (j not in wtlist) and (j not in mklist)]
-       # measure skylevel in all ps1 images
+       imgmask = [i for i in imglist if i.endswith('.weight.fits')]
+       imglist = [i for i in imglist if i not in imgmask]
        for jj in imglist:
           img_data,img_header=fits.getdata(jj, header=True)
           img_data += 6000
           skylevel.append(np.nanmean(img_data))
+    elif survey in ['decam', 'lco']:
+       imgmask = [i for i in imglist if i.endswith('.weight.fits')]
+       imglist = [i for i in imglist if i not in imgmask]
+       for jj in imglist:
+          img_data = fits.getdata(jj)
+          img_data = img_data[np.isfinite(img_data) & (img_data != 0)]
+          if survey == 'lco':
+             skylevel.append(np.median(img_data))
+          else:
+             skylevel.append(DECAM_SKY_NSIGMA * 1.4826 * np.median(np.abs(img_data - np.median(img_data))))
 
 #    elif len(welist):
 #       imglist = [j for j in imglist if j not in welist]
@@ -440,6 +446,15 @@ def sdss_swarp(imglist,_telescope='spectral',_ra='',_dec='',output='', objname='
         hd['TELESCOP'] = ('PS1', 'name of the telescope')
         hd['INSTRUME'] = ('PS1', 'instrument used')
         hd['SITEID'] = ('PS1', 'ID code of the Observatory site')
+    elif survey == 'decam':
+        hd['TELESCOP'] = ('DECam', 'name of the telescope')
+        hd['INSTRUME'] = ('DECam', 'instrument used')
+        hd['SITEID'] = ('DECam', 'ID code of the Observatory site')
+        hd['EXPTIME'] = (1, 'dummy exposure time')
+    elif survey == 'lco':
+        hd['TELESCOP'] = ('LCO', 'name of the telescope')
+        hd['INSTRUME'] = ('LCO', 'instrument used')
+        hd['SITEID'] = ('LCO', 'ID code of the Observatory site')
 
     ar, hdr = northupeastleft(data=ar, header=hd)
     out_fits = fits.PrimaryHDU(header=hd, data=ar)
@@ -534,17 +549,30 @@ def geturl(ra, dec, size=10000, output_size=None, filters="gri", format="fits", 
     return url
 
 ##################################################################################
-def sloanimage(img,survey='sloan',frames=[], show=False, force=False):
+def sloanimage(img='',survey='sloan',frames=[], show=False, force=False, targetid=None, tel='', filt=''):
    import sys
    from lsc.util import readhdr, readkey3, display_image
    from lsc.lscabsphotdef import deg2HMS
-   if show:
-      display_image(img,1,True,'','')
-   hdr = readhdr(img)
-   _ra = readkey3(hdr,'RA')
-   _dec = readkey3(hdr,'DEC')
-   _object = readkey3(hdr,'object')
-   _filter = readkey3(hdr,'filter')
+   from lsc.mysqldef import query
+   from lsc.myloopdef import conn
+   if img:
+      if show:
+         display_image(img,1,True,'','')
+      hdr = readhdr(img)
+      _ra = readkey3(hdr,'RA')
+      _dec = readkey3(hdr,'DEC')
+      _object = readkey3(hdr,'object')
+      _instrume = readkey3(hdr,'instrume')
+      _filter = readkey3(hdr,'filter')
+   elif targetid:
+      target = query(['select ra0, dec0 from targets where id={:d}'.format(int(targetid))], conn)[0]
+      _ra = float(target['ra0'])
+      _dec = float(target['dec0'])
+      _object = query(['select name from targetnames where targetid={:d}'.format(int(targetid))], conn)[0]['name']
+      _instrume = tel
+      _filter = filt
+   else:
+      sys.exit('exit, give an image or a targetid')
    _radius = 1100
    filt={'up':'u','gp':'g','rp':'r','ip':'i','zs':'z'}
 
@@ -553,28 +581,22 @@ def sloanimage(img,survey='sloan',frames=[], show=False, force=False):
    else:
       _band = _filter
 
-   inst = lsc.instruments.get_instrument(hdr)
+   inst = lsc.instruments.get_instrument(_instrume)
    _telescope = inst.template_name
 
    print(_ra, _dec, _band, _radius)
    if survey == 'sloan':
       frames = downloadsdss(_ra, _dec, _band, _radius, force)
    elif survey == 'ps1':
-      # tile around the coordinates of the source by 0.15 deg
-      delta= 0.15
-      DR = delta/np.cos(_dec*np.pi/180)
-      DD = delta
-      frames = []
-      for i in [-2.0, -1.0, 0.0, 1.0, 2.0]:
-          frame = geturl(_ra+i*DR, _dec+i*DD, filters=_band)
-          frames.append(frame)
-      for i in [-2.0, -1.0, 0.0, 1.0, 2.0]:
-          frame = geturl(_ra+i*DR, _dec-i*DD, filters=_band)
-          frames.append(frame)
+      frames = download_ps1(_ra, _dec, _band, force=force)
+   elif survey == 'decam':
+      frames = download_decam(_ra, _dec, _band, force=force)
+   elif survey == 'lco':
+      frames = download_lco(frames[0], force=force) if len(frames) else []
    if len(frames):
        out, varimg = sdss_swarp(frames,_telescope,_ra,_dec,'',_object, survey, show=show)
    else:
-       sys.exit('exit, no PS1 images have been downloaded')
+       sys.exit('exit, no {} images have been downloaded'.format(survey))
    return out, varimg
 ####################################################
 
@@ -633,3 +655,127 @@ def downloadPS1(homedir,filename):
     return frames
 
 ################################################################################################################
+
+
+def get_with_retries(url):
+    for attempt in range(1, DOWNLOAD_RETRIES + 1):
+        try:
+            return requests.get(url, timeout=600)
+        except requests.exceptions.ConnectionError as e:
+            if attempt == DOWNLOAD_RETRIES:
+                raise
+            print('download attempt {} of {} failed ({}), retrying in {} s'.format(attempt, DOWNLOAD_RETRIES, e, DOWNLOAD_RETRY_WAIT))
+            time.sleep(DOWNLOAD_RETRY_WAIT)
+
+
+def legacy_cutout(ra, dec, band, output, force=False):
+    weight_output = output.replace('.fits', '.weight.fits')
+    if force or not os.path.isfile(output):
+        params = {'ra': ra, 'dec': dec, 'pixscale': DECAM_PIXSCALE, 'size': DECAM_TILE_SIZE, 'bands': band, 'layer': 'ls-dr10'}
+        response = get_with_retries('https://www.legacysurvey.org/viewer/fits-cutout?' + urlencode(params) + '&invvar')
+        if response.status_code != 200 or not response.content.startswith(b'SIMPLE'):
+            print('no DECam cutout: HTTP {}'.format(response.status_code))
+            return None, None
+        with fits.open(io.BytesIO(response.content)) as hdulist:
+            fits.writeto(output, hdulist[0].data, hdulist[0].header, overwrite=True)
+            if len(hdulist) > 1 and hdulist[1].data is not None:
+                fits.writeto(weight_output, hdulist[1].data, hdulist[1].header, overwrite=True)
+            else:
+                print('no DECam invvar for {}'.format(output))
+    return output, (weight_output if os.path.isfile(weight_output) else None)
+
+
+def download_decam(_ra, _dec, _band, force=False):
+    images = []
+    weights = []
+    for i in [-1, 0, 1]:
+        for j in [-1, 0, 1]:
+            ra = _ra + i * DECAM_TILE_STEP / np.cos(np.radians(_dec))
+            dec = _dec + j * DECAM_TILE_STEP
+            name = 'decam_{:.5f}_{:+.5f}_{}'.format(ra, dec, _band)
+            image, weight = legacy_cutout(ra, dec, _band, name + '.fits', force)
+            if image is None or not np.any(fits.getdata(image)):
+                continue
+            images.append(image)
+            weights.append(weight)
+    if not images:
+        print('no DECam coverage at {} {} in {}'.format(_ra, _dec, _band))
+        return []
+    return images + weights if all(weights) else images
+
+
+def ps1_cutout(ra, dec, filename, output, force=False):
+    if force or not os.path.isfile(output):
+        params = {'ra': ra, 'dec': dec, 'size': PS1_CUTOUT_SIZE, 'format': 'fits', 'red': filename}
+        response = get_with_retries(PS1_CUTOUT_URL + '?' + urlencode(params))
+        if response.status_code != 200 or not response.content.startswith(b'SIMPLE'):
+            print('no PS1 cutout of {}: HTTP {}'.format(filename, response.status_code))
+            return None
+        with open(output, 'wb') as f:
+            f.write(response.content)
+    return output
+
+
+def download_ps1(_ra, _dec, _band, force=False):
+    half = PS1_CUTOUT_SIZE * PS1_PIXSCALE / 3600. / 2.
+    skycells = {}
+    for i in [-1, 0, 1]:
+        for j in [-1, 0, 1]:
+            ra = _ra + i * half / np.cos(np.radians(_dec))
+            dec = _dec + j * half
+            table = Table.read('{}?ra={}&dec={}&filters={}&type=stack,stack.wt&format=fits'.format(PS1_FILENAMES_URL, ra, dec, _band), format='ascii')
+            for row in table:
+                skycell = skycells.setdefault('{}.{:03d}'.format(row['projcell'], int(row['subcell'])), {'center': (ra, dec)})
+                skycell[row['type']] = row['filename']
+    images = []
+    weights = []
+    for skycell, files in sorted(skycells.items()):
+        if 'stack' not in files:
+            continue
+        name = 'ps1_{}_{}'.format(skycell, _band)
+        image = ps1_cutout(*files['center'], files['stack'], name + '.fits', force)
+        if image is None:
+            continue
+        with fits.open(image) as hdulist:
+            data = hdulist[0].data.astype(float)
+            header = hdulist[0].header
+        good = np.isfinite(data)
+        if not good.any():
+            continue
+        fits.writeto(image, np.where(good, data, 0.).astype(np.float32), header, overwrite=True)
+        images.append(image)
+        variance = ps1_cutout(*files['center'], files['stack.wt'], name + '.var.fits', force) if 'stack.wt' in files else None
+        if variance is None:
+            weights.append(None)
+            continue
+        variance_data = fits.getdata(variance).astype(float)
+        weight = np.where(good & np.isfinite(variance_data) & (variance_data > 0), 1. / np.where(variance_data > 0, variance_data, 1.), 0.).astype(np.float32)
+        fits.writeto(name + '.weight.fits', weight, header, overwrite=True)
+        weights.append(name + '.weight.fits')
+    if not images:
+        print('no PS1 coverage at {} {} in {}'.format(_ra, _dec, _band))
+        return []
+    return images + weights if all(weights) else images
+
+
+def download_lco(url, force=False):
+    import io
+    import requests
+    name = 'lco_' + os.path.basename(url.split('?')[0]).replace('.fits.fz', '').replace('.fits', '')
+    if force or not os.path.isfile(name + '.fits') or not os.path.isfile(name + '.weight.fits'):
+        response = requests.get(url, timeout=600)
+        if response.status_code != 200:
+            print('LCO archive download failed: HTTP {}'.format(response.status_code))
+            return []
+        with fits.open(io.BytesIO(response.content)) as hdulist:
+            header = hdulist['SCI'].header.copy()
+            data = hdulist['SCI'].data.astype(float)
+            weight = np.ones_like(data)
+            if 'ERR' in hdulist:
+                error = hdulist['ERR'].data.astype(float)
+                weight = np.where(error > 0, 1. / np.where(error > 0, error, 1.) ** 2, 0.)
+            if 'BPM' in hdulist:
+                weight[hdulist['BPM'].data > 0] = 0.
+        fits.writeto(name + '.fits', data, header, overwrite=True)
+        fits.writeto(name + '.weight.fits', weight, header, overwrite=True)
+    return [name + '.fits', name + '.weight.fits']

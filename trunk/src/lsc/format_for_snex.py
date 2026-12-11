@@ -1,16 +1,36 @@
 import getpass
+import io
 import json
 import os
 import sys
 from datetime import datetime
 
+import numpy as np
 import requests
+from astropy import units as u
+from astropy.coordinates import SkyCoord
+from astropy.io import fits
+from astropy.nddata import Cutout2D
 from astropy.time import Time
+from astropy.visualization import ZScaleInterval
+from astropy.wcs import WCS
+from astropy.wcs.utils import proj_plane_pixel_scales
+from matplotlib.figure import Figure
+from reproject import reproject_interp
+import sep
 
 import lsc
 
 DEFAULT_GROUPIDCODE = 1703768065789
 AUTO_UPLOAD_MARKER = os.path.join(lsc.util.workdirectory, 'snex_auto_upload_since')
+TRIPLET_SIZE = 1.8 * u.arcmin
+COORDINATE_TOLERANCE = 0.1 * u.arcsec
+TRIPLET_GAP = 0.02
+CANDIDATE_NSIGMA = 5.
+CANDIDATE_MINAREA = 5
+CANDIDATE_MAX_ELONGATION = 2.
+CANDIDATE_DIPOLE_FWHM = 2.
+CANDIDATE_MAX = 20
 _conn = None
 _auth = None
 _warned = False
@@ -113,6 +133,42 @@ def get_target(targetid, cache=None):
     return target_id, standard
 
 
+def sync_coordinates(since):
+    shifted = []
+    offset = 0
+    while True:
+        response = _api('GET', '/api/targets/', params={'modified_after': since.strftime('%Y-%m-%dT%H:%M:%SZ'),
+                                                        'limit': 100, 'offset': offset})
+        for target in response['results']:
+            if target.get('ra') is None or target.get('dec') is None:
+                continue
+            targetid = ''
+            for name in [target['name']] + [alias['name'] for alias in target.get('aliases') or []]:
+                targetid = lsc.mysqldef.gettargetid(name, '', '', lsc.myloopdef.conn)
+                if targetid:
+                    break
+            if not targetid or is_standard(int(targetid)):
+                continue
+            targetid = int(targetid)
+            row = _query('select ra0, dec0 from targets where id={:d}'.format(targetid))[0]
+            new = SkyCoord(float(target['ra']), float(target['dec']), unit='deg')
+            if row['ra0'] is not None and row['dec0'] is not None:
+                separation = SkyCoord(float(row['ra0']), float(row['dec0']), unit='deg').separation(new)
+                if separation <= COORDINATE_TOLERANCE:
+                    continue
+                moved = '{:.2f} arcsec'.format(separation.to_value(u.arcsec))
+            else:
+                moved = 'from no position'
+            lsc.mysqldef.updatevalue('targets', ['ra0', 'dec0'], [float(new.ra.deg), float(new.dec.deg)], targetid, filename0='id')
+            print('Coordinate sync moved pipeline target {} ({}) {} to {:.7f} {:.7f}'.format(
+                targetid, target['name'], moved, new.ra.deg, new.dec.deg))
+            shifted.append(targetid)
+        offset += len(response['results'])
+        if not response['results'] or offset >= response['count']:
+            break
+    return shifted
+
+
 def measured(value):
     try:
         value = float(value)
@@ -141,6 +197,8 @@ def photometry_value(row):
         'dapmag': measured(row['dapmag']),
         'background_subtracted': row['filetype'] == 3,
     }
+    if value['background_subtracted'] and value['magnitude'] is None:
+        value['limit'] = measured(row['limmag'])
     try:
         response = requests.get('https://archive-api.lco.global/frames/',
                                 params={'basename_exact': value['basename'], 'include_related_frames': False},
@@ -154,7 +212,7 @@ def photometry_value(row):
         print('Could not look up the archive frame id for {}: {}'.format(value['basename'], e))
     if value['background_subtracted']:
         value['reduction_type'] = 'manual'
-        value['template_source'] = next((source for source in ('SDSS', 'PS1') if source in row['filename']), 'LCO')
+        value['template_source'] = next((source for source in ('SDSS', 'PS1', 'DECam') if source in row['filename']), 'LCO')
         algorithm = {0: 'Hotpants', 1: 'PyZOGY'}.get(row['difftype'])
         if algorithm:
             value['subtraction_algorithm'] = algorithm
@@ -166,13 +224,13 @@ def photometry_value(row):
     return value
 
 
-def upload_photometry(filenames, final=True):
+def upload_photometry(filenames, final=True, incremental=True):
     if not os.environ.get('SNEX_URL', ''):
         raise RuntimeError('SNEX_URL must be set to upload to SNEx')
     if not configured() and not sys.stdin.isatty():
         raise RuntimeError('SNEX_API_TOKEN must be set to upload to SNEx without a terminal')
     since = None
-    if not final:
+    if not final and incremental:
         try:
             with open(AUTO_UPLOAD_MARKER) as f:
                 since = datetime.strptime(f.read().strip(), '%Y-%m-%d %H:%M:%S')
@@ -222,7 +280,7 @@ def upload_photometry(filenames, final=True):
         except Exception as e:
             failed.append(filename)
             print('SNEx upload failed for {}: {}'.format(filename, e))
-    if not final:
+    if not final and incremental:
         with open(AUTO_UPLOAD_MARKER, 'w') as f:
             f.write(started.strftime('%Y-%m-%d %H:%M:%S'))
     print('SNEx photometry: {created} created, {updated} updated, {unchanged} unchanged, {kept_final} kept as final, '
@@ -231,7 +289,99 @@ def upload_photometry(filenames, final=True):
     return failed
 
 
-def upload_difference_images(filenames):
+def _post_image(target_id, path, data_product_type, groups):
+    if not os.path.isfile(path):
+        path += '.fz'
+    product_id = os.path.basename(path).split('.fits')[0]
+
+    def post(groups):
+        with open(path, 'rb') as f:
+            return _api('POST', '/api/dataproducts/', files={'file': (os.path.basename(path), f, 'image/fits')},
+                        data=_with_groups({'target': target_id, 'data_product_type': data_product_type,
+                                           'product_id': product_id}, groups, encode=True))
+    return _post_with_groups(groups, post)
+
+
+def _image(path):
+    path = path if os.path.isfile(path) else path + '.fz'
+    with fits.open(path) as hdulist:
+        hdu = hdulist['SCI'] if 'SCI' in hdulist else next(h for h in hdulist if h.data is not None)
+        return hdu.data.astype(float), WCS(hdu.header).celestial
+
+
+def triplet_panels(row, value, size):
+    science = _query('select photlco.filepath, photlco.filename from photpairing join photlco '
+                     'on photlco.filename=photpairing.namein where photpairing.nameout="{}"'.format(row['filename']))[0]
+    target = _query('select ra0, dec0 from targets where id={:d}'.format(int(row['targetid'])))[0]
+    data, wcs = _image(science['filepath'] + science['filename'])
+    cutout = Cutout2D(data, SkyCoord(float(target['ra0']), float(target['dec0']), unit='deg'), size,
+                      wcs=wcs, mode='partial', fill_value=np.nan)
+    panels = [cutout.data] + [reproject_interp(_image(value[key]), cutout.wcs, shape_out=cutout.shape, return_footprint=False)
+                              for key in ('template_image', 'difference_image')]
+    return panels, cutout.wcs
+
+
+def triplet_png(panels):
+    fig = Figure(figsize=(3 * (1 + TRIPLET_GAP) - TRIPLET_GAP, 1), dpi=600, facecolor='white')
+    fig.subplots_adjust(left=0, right=1, bottom=0, top=1, wspace=TRIPLET_GAP)
+    for ax, panel in zip(fig.subplots(1, 3), panels):
+        finite = np.isfinite(panel) & (np.abs(panel) > 1e-20)
+        vmin, vmax = ZScaleInterval().get_limits(panel[finite]) if finite.any() else (0, 1)
+        ax.imshow(panel, origin='lower', cmap='gray', vmin=vmin, vmax=vmax)
+        ax.axis('off')
+    buffer = io.BytesIO()
+    fig.savefig(buffer, format='png', facecolor='white')
+    return buffer.getvalue()
+
+
+def triplet_layout(size):
+    width = 1. / (3 + 2 * TRIPLET_GAP)
+    return {'size_arcmin': round(size.to(u.arcmin).value, 3), 'panel_width': width,
+            'panel_left': [k * (1 + TRIPLET_GAP) * width for k in range(3)]}
+
+
+def find_candidates(diff, wcs, row):
+    valid = np.isfinite(diff) & (np.abs(diff) > 1e-20)
+    if valid.sum() < 100:
+        return []
+    pixels = diff[valid]
+    median = np.median(pixels)
+    sigma = 1.4826 * np.median(np.abs(pixels - median))
+    if not sigma > 0:
+        return []
+    data = np.ascontiguousarray(np.where(valid, diff - median, 0.), dtype=np.float64)
+    mask = np.ascontiguousarray(~valid)
+    pixscale = float(np.mean(np.abs(proj_plane_pixel_scales(wcs))) * 3600.)
+    fwhm = measured(row['fwhm'])
+    radius = fwhm / pixscale if fwhm else 3.
+    zeropoint, exptime = measured(row['zn']), row['exptime']
+    sources = sep.extract(data, CANDIDATE_NSIGMA, err=sigma, mask=mask, minarea=CANDIDATE_MINAREA)
+    negatives = sep.extract(-data, CANDIDATE_NSIGMA, err=sigma, mask=mask, minarea=CANDIDATE_MINAREA)
+    ny, nx = diff.shape
+    candidates = []
+    for source in sources:
+        if source['flag'] & sep.OBJ_TRUNC or not source['b'] > 0 or source['a'] / source['b'] > CANDIDATE_MAX_ELONGATION:
+            continue
+        if len(negatives) and np.min(np.hypot(negatives['x'] - source['x'], negatives['y'] - source['y'])) < CANDIDATE_DIPOLE_FWHM * radius:
+            continue
+        flux, fluxerr, _ = sep.sum_circle(data, [source['x']], [source['y']], radius, err=sigma, mask=mask)
+        if not flux[0] > 0:
+            continue
+        ra, dec = wcs.pixel_to_world_values(source['x'], source['y'])
+        good_zeropoint = zeropoint is not None and exptime
+        candidates.append({
+            'ra': round(float(ra), 6),
+            'dec': round(float(dec), 6),
+            'mag': round(float(-2.5 * np.log10(flux[0] / exptime) + zeropoint), 3) if good_zeropoint else None,
+            'error': round(float(1.0857 * fluxerr[0] / flux[0]), 3),
+            'snr': round(float(flux[0] / fluxerr[0]), 1),
+            'x': round(float((source['x'] + 0.5) / nx), 4),
+            'y': round(float(1. - (source['y'] + 0.5) / ny), 4),
+        })
+    return sorted(candidates, key=lambda c: -c['snr'])[:CANDIDATE_MAX]
+
+
+def upload_difference_images(filenames, size=TRIPLET_SIZE, extras=None, candidates=False):
     if not configured():
         raise RuntimeError('SNEX_URL and SNEX_API_TOKEN must be set to upload images to SNEx')
     targets, posted, failed = {}, 0, []
@@ -243,25 +393,27 @@ def upload_difference_images(filenames):
             row = rows[0]
             target_id, standard = get_target(row['targetid'], targets)
             value = photometry_value(row)
-            for data_product_type in ('difference_image', 'template_image'):
-                if not value.get(data_product_type):
-                    continue
-                path = value[data_product_type] if os.path.isfile(value[data_product_type]) else value[data_product_type] + '.fz'
-                params = {'target': target_id, 'data_product_type': data_product_type,
-                          'product_id': os.path.basename(path).split('.fits')[0]}
+            product_id = os.path.basename(value['difference_image']).split('.fits')[0]
+            panels, wcs = triplet_panels(row, value, size)
+            png = triplet_png(panels)
+            extra_data = dict(triplet_layout(size), template_source=value.get('template_source'), limit=value.get('limit'),
+                              **(extras or {}).get(filename, {}))
+            if candidates:
+                extra_data['candidates'] = find_candidates(panels[2], wcs, row)
+            params = {'target': target_id, 'data_product_type': 'difference_image', 'product_id': product_id,
+                      'extra_data': json.dumps(extra_data)}
 
-                def post(groups):
-                    with open(path, 'rb') as f:
-                        return _api('POST', '/api/dataproducts/', files={'file': (os.path.basename(path), f, 'image/fits')},
-                                    data=_with_groups(params, groups, encode=True))
-                if not _post_with_groups(photometry_groups(row), post).get('already_posted'):
-                    posted += 1
+            def post(groups):
+                return _api('POST', '/api/dataproducts/', files={'file': (product_id + '.png', png, 'image/png')},
+                            data=_with_groups(params, groups, encode=True))
+            _post_with_groups(photometry_groups(row), post)
+            posted += 1
         except (requests.ConnectionError, requests.Timeout, SNExAuthError):
             raise
         except Exception as e:
             failed.append(filename)
             print('SNEx image upload failed for {}: {}'.format(filename, e))
-    print('SNEx difference images: {} files posted, {} frames failed'.format(posted, len(failed)))
+    print('SNEx difference images: {} triplets posted, {} frames failed'.format(posted, len(failed)))
     return failed
 
 

@@ -24,6 +24,7 @@ import lsc
 DEFAULT_GROUPIDCODE = 1703768065789
 AUTO_UPLOAD_MARKER = os.path.join(lsc.util.workdirectory, 'snex_auto_upload_since')
 TRIPLET_SIZE = 1.8 * u.arcmin
+COORDINATE_TOLERANCE = 0.1 * u.arcsec
 TRIPLET_GAP = 0.02
 CANDIDATE_NSIGMA = 5.
 CANDIDATE_MINAREA = 5
@@ -132,6 +133,42 @@ def get_target(targetid, cache=None):
     return target_id, standard
 
 
+def sync_coordinates(since):
+    shifted = []
+    offset = 0
+    while True:
+        response = _api('GET', '/api/targets/', params={'modified_after': since.strftime('%Y-%m-%dT%H:%M:%SZ'),
+                                                        'limit': 100, 'offset': offset})
+        for target in response['results']:
+            if target.get('ra') is None or target.get('dec') is None:
+                continue
+            targetid = ''
+            for name in [target['name']] + [alias['name'] for alias in target.get('aliases') or []]:
+                targetid = lsc.mysqldef.gettargetid(name, '', '', lsc.myloopdef.conn)
+                if targetid:
+                    break
+            if not targetid or is_standard(int(targetid)):
+                continue
+            targetid = int(targetid)
+            row = _query('select ra0, dec0 from targets where id={:d}'.format(targetid))[0]
+            new = SkyCoord(float(target['ra']), float(target['dec']), unit='deg')
+            if row['ra0'] is not None and row['dec0'] is not None:
+                separation = SkyCoord(float(row['ra0']), float(row['dec0']), unit='deg').separation(new)
+                if separation <= COORDINATE_TOLERANCE:
+                    continue
+                moved = '{:.2f} arcsec'.format(separation.to_value(u.arcsec))
+            else:
+                moved = 'from no position'
+            lsc.mysqldef.updatevalue('targets', ['ra0', 'dec0'], [float(new.ra.deg), float(new.dec.deg)], targetid, filename0='id')
+            print('Coordinate sync moved pipeline target {} ({}) {} to {:.7f} {:.7f}'.format(
+                targetid, target['name'], moved, new.ra.deg, new.dec.deg))
+            shifted.append(targetid)
+        offset += len(response['results'])
+        if not response['results'] or offset >= response['count']:
+            break
+    return shifted
+
+
 def measured(value):
     try:
         value = float(value)
@@ -187,13 +224,13 @@ def photometry_value(row):
     return value
 
 
-def upload_photometry(filenames, final=True):
+def upload_photometry(filenames, final=True, incremental=True):
     if not os.environ.get('SNEX_URL', ''):
         raise RuntimeError('SNEX_URL must be set to upload to SNEx')
     if not configured() and not sys.stdin.isatty():
         raise RuntimeError('SNEX_API_TOKEN must be set to upload to SNEx without a terminal')
     since = None
-    if not final:
+    if not final and incremental:
         try:
             with open(AUTO_UPLOAD_MARKER) as f:
                 since = datetime.strptime(f.read().strip(), '%Y-%m-%d %H:%M:%S')
@@ -243,7 +280,7 @@ def upload_photometry(filenames, final=True):
         except Exception as e:
             failed.append(filename)
             print('SNEx upload failed for {}: {}'.format(filename, e))
-    if not final:
+    if not final and incremental:
         with open(AUTO_UPLOAD_MARKER, 'w') as f:
             f.write(started.strftime('%Y-%m-%d %H:%M:%S'))
     print('SNEx photometry: {created} created, {updated} updated, {unchanged} unchanged, {kept_final} kept as final, '

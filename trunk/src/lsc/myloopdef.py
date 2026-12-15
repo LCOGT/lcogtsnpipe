@@ -1931,7 +1931,7 @@ def run_merge(imglist, _redu=False):
 ########################################################################################
 
 def run_ingestsloan(imglist,imgtype = 'sloan', ps1frames='', show=False, force=False, targetid=None, tel='fa', filt=''):
-    command = 'lscingestsloan.py ' + ' '.join(imglist)
+    command = 'lscingesttemplate.py ' + ' '.join(imglist)
     if imgtype != 'sloan':
         command += ' --type ' + imgtype
     if ps1frames:

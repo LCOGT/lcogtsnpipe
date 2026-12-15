@@ -163,7 +163,7 @@ def survey_available(source, dec, band):
 
 
 def ingest_template(targetid, filt, band, image, source, timeout, frame=None):
-    cmd = ['lscingestsloan.py', image['filepath'] + image['filename'], '--type', SURVEY_TYPES[source]]
+    cmd = ['lscingesttemplate.py', image['filepath'] + image['filename'], '--type', SURVEY_TYPES[source]]
     if frame:
         cmd += ['--frameurl', frame['url']]
     workdir = tempfile.mkdtemp(dir=lsc.util.workdirectory)

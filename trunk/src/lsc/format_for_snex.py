@@ -143,14 +143,20 @@ def sync_coordinates(since):
             if target.get('ra') is None or target.get('dec') is None:
                 continue
             targetid = ''
-            for name in [target['name']] + [alias['name'] for alias in target.get('aliases') or []]:
+            names = [target['name']] + [alias['name'] for alias in target.get('aliases') or []]
+            for name in names:
                 targetid = lsc.mysqldef.gettargetid(name, '', '', lsc.myloopdef.conn)
                 if targetid:
                     break
             if not targetid or is_standard(int(targetid)):
                 continue
             targetid = int(targetid)
-            row = _query('select ra0, dec0 from targets where id={:d}'.format(targetid))[0]
+            row = _query('select ra0, dec0, groupidcode from targets where id={:d}'.format(targetid))[0]
+            for name in names:
+                name = name.replace(' ', '')
+                if not _query('select id from targetnames where name="{}"'.format(name)):
+                    lsc.mysqldef.insert_values(_conn, 'targetnames', {'name': name, 'targetid': targetid, 'groupidcode': row['groupidcode']})
+                    print('Name sync added {} to pipeline target {}'.format(name, targetid))
             new = SkyCoord(float(target['ra']), float(target['dec']), unit='deg')
             if row['ra0'] is not None and row['dec0'] is not None:
                 separation = SkyCoord(float(row['ra0']), float(row['dec0']), unit='deg').separation(new)

@@ -521,7 +521,7 @@ def targimg(img='', hdrt=None):
                   img=img, ra=_ra, dec=_dec, obj=_object)
             raise Exception (error)
 
-        _targetid=lsc.mysqldef.gettargetid('',_ra,_dec,lsc.myloopdef.conn,.01,False)
+        _targetid=lsc.mysqldef.gettargetid('',_ra,_dec,lsc.myloopdef.conn,1./3600,False)
         if _targetid:
             print('# target at this coordinate with a different name, add name '+str(_ra)+' '+str(_dec))
             dictionary1={'name':_object,'targetid':_targetid,'groupidcode':_group}

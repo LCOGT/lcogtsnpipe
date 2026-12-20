@@ -43,7 +43,7 @@ def deg2HMS(ra='', dec='', round=False):
 
 def vizq(_ra,_dec,catalogue,radius):
     ''' Query vizquery '''
-    _site='vizier.u-strasbg.fr'
+    _site='vizier.cfa.harvard.edu'
     cat={'usnoa2':['I/252/out','USNO-A2.0','Rmag'],'2mass':['II/246/out','2MASS','Jmag'],
          'landolt':['II/183A/table2','','Vmag,B-V,U-B,V-R,R-I,Star,e_Vmag'],
          'ucac4':['I/322A/out','','Bmag,Vmag,gmag,rmag,imag,e_Vmag,e_Bmag,e_gmag,e_rmag,e_imag,UCAC4'],

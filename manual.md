@@ -281,7 +281,7 @@ science images (images where the target was visible), and TEMPDATE as
 the epoch(s) of the reference images. ID refers to the ID number of a
 specific file. IN refers to the instrument prefix (kb for SBIG, fl for
 Sinistro, fs for Spectral). TEMPTEL is the instrument prefix for the
-template image (kb, fl, fs, fa, or SDSS). If you don't give this option, it
+template image (kb, fl, fs, fa, SDSS, PS1, or DECam). If you don't give this option, it
 will select the same instrument given with -T.
 
 ## Prepare the Reference Images
@@ -361,6 +361,32 @@ will select the same instrument given with -T.
     lscloop.py -n NAME -e TEMPDATE --filetype 4 -s cosmic
     ```
 
+### DECam References
+
+DECam templates are cutouts from the Legacy Surveys DR10 coadds. They are only available in _griz_ and mostly south of dec +34.
+
+1.  Choose a set of science images that includes one image with each camera--filter combination used. Then run the following command once for each of those images, using the ID numbers to choose individual frames. This will take a while.
+    ```
+    lscloop.py -n NAME -e TARGDATE -d ID -s ingestdecam
+    ```
+
+    The TEMPDATE for DECam frames is always 20190101. This is a placeholder, not the date of the observations.
+
+2.  Generate PSFs for the DECam images.
+    ```
+    ds9 &
+    ```
+    ```
+    lscloop.py -n NAME -e 20190101 --filetype 4 -s psf --show --fwhm 5 --use-sextractor
+    ```
+
+3.  Copy the variance images to the right place for use as cosmic ray masks.
+    ```
+    lscloop.py -n NAME -e 20190101 --filetype 4 -s cosmic
+    ```
+
+4.  When you run the subtraction below, use `--temptel DECam --tempdate 20190101`.
+
 ## Do the Image Subtraction
 
 1.  Run cosmic ray rejection on all the science images. This will take a while.
@@ -383,7 +409,7 @@ will select the same instrument given with -T.
     lscloop.py -n NAME -e TARGDATE-TARGDATE -b psf -s psf --show --fwhm 7 --datamax 75000
     ```
 
-3.  Once all the cosmic ray rejection is done (for science and reference images), run the subtraction. This will take a while. By default, `--tempdate=19990101-20080101` (useful for SDSS, PS1, and any other archival template image), `--temptel=IN`, `--fixpix=False`, and `--difftype=0` (0 = HOTPANTS, 1 = Optimal). For archival templates, the telescope name (`-T`) must be `kb, fs, fl, fa, ep,` or `sq` and `--temptel` is `PS1` or `SDSS`
+3.  Once all the cosmic ray rejection is done (for science and reference images), run the subtraction. This will take a while. By default, `--tempdate=19990101-20080101` (this covers most SDSS templates; for PS1 and DECam, set `--tempdate` to the TEMPDATE of the template), `--temptel=IN`, `--fixpix=False`, and `--difftype=0` (0 = HOTPANTS, 1 = Optimal). For archival templates, the telescope name (`-T`) must be `kb, fs, fl, fa, ep,` or `sq` and `--temptel` is `SDSS`, `PS1`, or `DECam`
     ```
     lscloop.py -n NAME -e TARGDATE-TARGDATE --normalize t -T IN [--tempdate TEMPDATE] [--temptel TEMPTEL] [--fixpix] [--difftype 1] -s diff
     ```
